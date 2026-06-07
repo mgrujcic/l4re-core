@@ -14,6 +14,7 @@
  */
 #pragma once
 
+#include "l4/re/rm_direct.h"
 #include <l4/sys/types.h>
 
 #include <l4/re/rm>
@@ -330,5 +331,11 @@ namespace L4Re
      */
     void initial_caps(Cap_entry *first) noexcept
     { _env.caps = first; }
+
+    Direct_rm* direct_rm() const noexcept 
+    { return reinterpret_cast<Direct_rm *>(_env.direct_rm); }
+
+    void direct_rm(Direct_rm *rm_addr) noexcept 
+    { _env.direct_rm = reinterpret_cast<l4_addr_t>(rm_addr); }
   };
 };

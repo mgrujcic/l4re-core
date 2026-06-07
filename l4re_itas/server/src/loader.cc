@@ -47,6 +47,7 @@ struct Entry_data
   l4_addr_t stack;
   l4_umword_t ex_regs_flags;
   L4::Cap<L4Re::Rm> rm;
+  L4Re::Direct_rm* rm_addr;
 };
 
 static Loader *__loader;
@@ -253,6 +254,7 @@ L4Re_app_model::add_env()
   e.rm(__loader_entry.rm);
   e.main_thread(app_thread);
   e.itas(sigmgr.obj_cap());
+  e.direct_rm(__loader_entry.rm_addr);
 
   return _stack.push(e);
 }
@@ -365,6 +367,9 @@ bool Loader::start(L4::Cap<L4Re::Dataspace> bin, l4re_aux_t *aux)
   L4Re::chkcap(dispatcher.register_obj(Global::local_rm.get()),
                "l4re_itas: could not register Rm");
   __loader_entry.rm = Global::local_rm->obj_cap();
+  __loader_entry.rm_addr = static_cast<L4Re::Direct_rm *>(Global::local_rm.get());
+
+  // TODO: make setting the local rm address 
 
   L4Re::chkcap(dispatcher.register_obj(&sigmgr),
                "l4re_itas: could not register Signal_manager");

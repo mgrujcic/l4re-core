@@ -40,6 +40,7 @@ App_task::App_task()
     _alloc(Allocator::root_allocator()),
     _rm(_alloc->make_obj<Region_map>())
 {
+  printf("konstruktor moe app taska\n");
   auto c = object_pool.cap_alloc()->alloc(_rm.get(), "moe-rm");
   c->dec_refcnt(1);
 }

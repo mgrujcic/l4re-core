@@ -13,6 +13,8 @@
 #include <l4/bid_config.h>
 #include <l4/re/rm>
 #include <l4/re/dataspace>
+#include <l4/re/env>
+#include <l4/re/rm_direct.h>
 
 #include <l4/sys/cxx/ipc_client>
 
@@ -42,10 +44,35 @@ Rm::attach(l4_addr_t *start, unsigned long size, Rm::Flags flags,
     mem = L4::Ipc::Cap<L4Re::Dataspace>();
 
   char const n = '\0';
-  l4_ret_t e = attach_t::call(c(), start, size, flags, mem, offs, align,
+  l4_ret_t e = 0;
+  if (L4Re::Env::env()->direct_rm() != 0 && l4_capability_equal(L4Re::Env::env()->rm().cap(), c().cap())) {
+    l4_kd_outstring("rm attach DIRECT start=");
+    l4_kd_outhex64(start ? *start : 0);
+    l4_kd_outstring(" size=");
+    l4_kd_outhex64(size);
+    l4_kd_outchar('\n');
+    l4_kd_outstring("direct_rm is not 0: ");
+    l4_kd_outhex64(reinterpret_cast<unsigned long>(L4Re::Env::env()->direct_rm()));
+    
+    l4_kd_outchar('\n');
+
+    e = L4Re::Env::env()->direct_rm()->direct_attach(
+                    start, size, flags, mem.cap(), offs, align,
+                    mem.cap().cap(), name, backing_offset);
+  } else {
+    l4_kd_outstring("rm attach IPC start=");
+    l4_kd_outhex64(start ? *start : 0);
+    l4_kd_outstring(" size=");
+    l4_kd_outhex64(size);
+    l4_kd_outchar('\n');
+    e = attach_t::call(c(), start, size, flags, mem, offs, align,
                               mem.cap().cap(), name ? name : &n, backing_offset);
+  }
+
+
   if (e < 0)
     return e;
+
 
 #ifdef CONFIG_MMU
   if ((flags & (F::Eager_map | F::No_eager_map)) == F::Eager_map)
@@ -64,13 +91,25 @@ Rm::detach(l4_addr_t start, unsigned long size, L4::Cap<Dataspace> *mem,
 {
   l4_addr_t rstart = 0, rsize = 0;
   l4_cap_idx_t mem_cap = L4_INVALID_CAP;
-  l4_ret_t e = detach_t::call(c(), start, size, flags, rstart, rsize, mem_cap);
+  l4_ret_t e;
+  if (L4Re::Env::env()->direct_rm() != 0 && l4_capability_equal(L4Re::Env::env()->rm().cap(), c().cap())) {
+    l4_kd_outstring("direct detach\n");
+    e = L4Re::Env::env()->direct_rm()->direct_detach(start, size, flags, rstart, rsize, mem_cap);
+  } else {
+    l4_kd_outstring("IPC detach\n");
+    e = detach_t::call(c(), start, size, flags, rstart, rsize, mem_cap);
+  }
   if (L4_UNLIKELY(e < 0))
     return e;
 
   if (mem)
     *mem = L4::Cap<L4Re::Dataspace>(mem_cap);
 
+  if(task.is_valid()) {
+    l4_kd_outstring("detach: task IS valid\n");
+  } else {
+    l4_kd_outstring("detach: task IS NOT valid\n");
+  }
   if (!task.is_valid())
     return e;
 

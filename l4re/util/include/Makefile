@@ -15,11 +15,13 @@ EXTRA_TARGET +=      \
   icu_svr            \
   item_alloc         \
   meta               \
+  mutex              \
   name_space_svr     \
   object_registry    \
   poll_timeout_kipclock \
   region_mapping     \
   region_mapping_svr \
+  region_mapping_direct_svr \
   vcon_svr           \
   video/goos_svr     \
   video/goos_fb      \

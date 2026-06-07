@@ -13,6 +13,7 @@
 #include <l4/re/dataspace>
 #include <l4/re/util/region_mapping_svr>
 #include <l4/re/debug>
+#include <l4/re/util/region_mapping_direct_svr>
 #include "debug.h"
 #include <stdlib.h>
 
@@ -44,7 +45,8 @@ using Region_map_interface =
 class Region_map
 : public L4Re::Util::Region_map<Region_handler, cxx::New_allocator>,
   public L4::Epiface_t<Region_map, Region_map_interface>,
-  public L4Re::Util::Rm_server<Region_map, Dbg>
+  public L4Re::Util::Rm_server<Region_map, Dbg>,
+  public L4Re::Util::Rm_direct_server<Region_map, Dbg>
 {
 private:
   typedef L4Re::Util::Region_map<Region_handler, cxx::New_allocator> Base;

@@ -15,9 +15,17 @@
 
 #pragma once
 
+#include <l4/re/error_helper>
+#include <l4/re/util/unique_cap>
 #include <l4/cxx/avl_map>
 #include <l4/sys/types.h>
 #include <l4/re/rm>
+#include <l4/re/env>
+#include <l4/re/util/debug>
+#include <l4/sys/semaphore>
+#include <l4/re/util/cap_alloc>
+#include <l4/re/util/mutex>
+
 
 namespace L4Re { namespace Util {
 
@@ -140,6 +148,8 @@ protected:
 
   Tree _rm; ///< Region map
   Tree _am; ///< Area map
+
+  // Mutex _mutex;
 
 private:
   l4_addr_t _start;
@@ -298,6 +308,7 @@ public:
 
     if (attach_flags & L4Re::Rm::F::In_area)
       {
+        l4_kd_outstring("IN AREA ON x86\n");
         Node r = _am.find_node(Region(beg, beg + size - 1));
         if (!r || (r->second.flags() & L4Re::Rm::F::Reserved))
           return L4_INVALID_PTR;
@@ -318,11 +329,21 @@ public:
 
     if (beg < min_addr() || beg + size - 1 > end)
       return L4_INVALID_PTR;
+    
+    if (attach_flags & L4Re::Rm::F::In_area)
+      {
+        Node r = _am.find_node(Region(beg, beg + size - 1));
+        if (!r->first.contains(Region(beg, beg + size - 1)))
+          l4_kd_outstring("In_area ATTACH WITH PARTIAL OVERLAP");
 
+      }
     if (_rm.insert(Region(beg, beg + size - 1,
                           name, name_len, backing_offset), hdlr).second
-        == 0)
+        == 0) {
+      // L4Re::Util::Err(L4Re::Util::Err::Normal, "RMAP")
+      //   .printf("attach successful. return :%lx\n", beg);
       return reinterpret_cast<void*>(beg);
+    }
 
     return L4_INVALID_PTR;
   }
@@ -437,6 +458,19 @@ public:
 
     return -L4_ENOENT;
   }
+
+  // Method introduces as op_find contained actions that should be executed
+  // under a guarantee that the underlying avl trees are unchanged
+  // TODO: find and fix unguarded calls to find() in the ITAS implementation.
+  //
+  // NOTE: Not strictly required for safety, added for serializability.
+  l4_ret_t tx_find(l4_addr_t &addr, unsigned long &size,
+               L4Re::Rm::Flags &flags, L4Re::Rm::Offset &offset,
+               L4::Cap<L4Re::Dataspace> &m) const noexcept
+  {
+  }
+
+
 
   l4_addr_t find_free(l4_addr_t start, l4_addr_t end, l4_addr_t size,
                       unsigned char align, L4Re::Rm::Flags attach_flags) const noexcept;

@@ -1,0 +1,52 @@
+// -*- Mode: C++ -*-
+// vim:ft=cpp
+#pragma once
+
+#include <l4/sys/types.h>
+
+namespace L4Re { namespace Util {
+
+class Mutex
+{
+private:
+  l4_uint32_t _locked = 0;
+
+public:
+  Mutex() noexcept = default;
+
+  Mutex(Mutex const &) = delete;
+  Mutex &operator = (Mutex const &) = delete;
+
+  bool try_lock() noexcept
+  {
+    l4_uint32_t expected = 0;
+    return __atomic_compare_exchange_n(&_locked, &expected, 1, false,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+  }
+
+  void lock() noexcept
+  {
+    for (;;)
+      {
+        while (__atomic_load_n(&_locked, __ATOMIC_RELAXED))
+          ;
+        if (try_lock())
+          return;
+      }
+  }
+
+  void unlock() noexcept
+  {
+    __atomic_store_n(&_locked, 0, __ATOMIC_RELEASE);
+  }
+
+private:
+  // TODO: Restore a semaphore-backed slow path once this code can safely
+  // allocate capabilities and kernel objects during bootstrap.
+  /*
+  Unique_cap<L4::Semaphore> _sem;
+  */
+};
+
+}
+}

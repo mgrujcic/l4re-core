@@ -1,0 +1,118 @@
+// vi:set ft=cpp: -*- Mode: C++ -*-
+/**
+ * \internal
+ * \file
+ * \brief Direct-call region mapper server template.
+ */
+#pragma once
+
+#include <l4/sys/types.h>
+#include <l4/re/rm>
+#include <l4/re/rm_direct.h>
+#include <l4/re/util/region_mapping>
+
+namespace L4Re { namespace Util {
+
+template<typename DERIVED, typename Dbg>
+struct Rm_direct_server : L4Re::Direct_rm
+{
+private:
+  DERIVED *rm() noexcept { return static_cast<DERIVED *>(this); }
+  DERIVED const *rm() const noexcept { return static_cast<DERIVED const *>(this); }
+
+public:
+  l4_ret_t
+  direct_attach(l4_addr_t *start,
+                unsigned long size,
+                L4Re::Rm::Flags flags,
+                L4::Cap<L4Re::Dataspace> mem,
+                L4Re::Rm::Offset offs,
+                unsigned char align,
+                l4_cap_idx_t client_cap_idx,
+                char const *name,
+                L4Re::Rm::Offset backing_offset) noexcept override
+  {
+    typename DERIVED::Dataspace ds;
+
+    if (!start)
+      return -L4_EINVAL;
+
+    if (!(flags & (Rm::F::Reserved | Rm::F::Kernel)))
+      {
+        // TODO: Add validation hook
+        // The RPC path op_attach invokes a ds_validate that also converts
+        // mem to the appropriate Derived::Dataspace type
+        
+        // For now, as the ITAS Region_map just uses L4::Cap<L4Re::Dataspace>
+        // as its dataspace type, an assignment is done.
+        
+        ds = mem;
+      }
+
+    size = l4_round_page(size);
+    l4_addr_t s = l4_trunc_page(*start);
+
+    if (size < L4_PAGESIZE)
+      return -L4_EINVAL;
+
+    Rm::Region_flags r_flags = flags.region_flags();
+    Rm::Attach_flags a_flags = flags.attach_flags();
+
+    typename DERIVED::Region_handler handler(ds, client_cap_idx, offs, r_flags);
+
+    unsigned name_len = 0;
+    if (name)
+      while(name[name_len] != '\0')
+        name_len++;
+
+    s = l4_addr_t(rm()->attach(reinterpret_cast<void *>(s), size,
+                               handler, a_flags, align,
+                               name, name_len, backing_offset));
+
+    if (s == L4_INVALID_ADDR)
+      return -L4_EADDRNOTAVAIL;
+
+    *start = s;
+    return L4_EOK;
+  }
+
+  /**
+   * Direct equivalent of the server-side RM detach operation.
+   */
+  l4_ret_t
+  direct_detach(l4_addr_t addr,
+                unsigned long size,
+                unsigned flags,
+                l4_addr_t &start,
+                l4_addr_t &rsize,
+                l4_cap_idx_t &mem_cap) noexcept override
+  {
+    Region r;
+    typename DERIVED::Region_handler h;
+
+    int err = rm()->detach(reinterpret_cast<void *>(addr), size, flags, &r, &h);
+    if (err < 0)
+      {
+        start = 0;
+        rsize = 0;
+        mem_cap = L4_INVALID_CAP;
+        return err;
+      }
+
+    if (r.invalid())
+      {
+        start = 0;
+        rsize = 0;
+        mem_cap = L4_INVALID_CAP;
+        return -L4_ENOENT;
+      }
+
+    start = r.start();
+    rsize = r.size();
+    mem_cap = h.client_cap_idx();
+
+    return err;
+  }
+};
+
+}}

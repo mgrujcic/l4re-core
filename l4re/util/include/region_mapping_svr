@@ -36,6 +36,8 @@ public:
                      L4::Ipc::String<> name, L4Re::Rm::Offset backing_offset)
   {
     typename DERIVED::Dataspace ds;
+    // L4Re::Util::Err(L4Re::Util::Err::Normal, "RMAP")
+    //   .printf("op_attach: _start=%lx\n", _start);
 
     if (!(flags & (Rm::F::Reserved | Rm::F::Kernel)))
       {

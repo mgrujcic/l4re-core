@@ -19,6 +19,7 @@
 
 #include "dispatcher.h"
 #include "debug.h"
+#include "dispatcher.h"
 
 #include <stdio.h>
 
@@ -26,9 +27,9 @@ using L4Re::Rm;
 using L4Re::Dataspace;
 using L4Re::Util::Region;
 
-Region_map::Region_map()
-  : Base(0,0)
-{}
+Region_map::Region_map() : Base(0, 0) {
+  Dbg(Dbg::Info).printf("Created an ITAS region map addr %p\n", this);
+}
 
 void
 Region_map::init()
@@ -45,6 +46,9 @@ l4_ret_t
 Region_ops::map(Region_handler const *h, l4_addr_t local_addr,
                 Region const &r, bool writable, l4_umword_t *result)
 {
+  Dbg info(Dbg::Info);
+  info.printf("ITAS Region_ops::map invoked\n");
+
   *result = 0;
 
   auto r_flags = h->flags();

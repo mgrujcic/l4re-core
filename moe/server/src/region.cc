@@ -18,6 +18,7 @@
 Region_map::Region_map()
   : Base(Moe::Virt_limit::start, Moe::Virt_limit::end)
 {
+  printf("Created moe Region_map\n");
   for (auto const &m: L4::Kip::Mem_desc::all(kip()))
     {
       if (m.type() != L4::Kip::Mem_desc::Reserved || !m.is_virtual())
