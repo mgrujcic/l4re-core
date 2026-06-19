@@ -132,6 +132,13 @@ typedef struct l4re_env_t
    * entry with a `flags` value of `~0ul`.
    */
   l4re_env_cap_entry_t *caps;
+
+  /**
+   * Task-local address of the direct region mapper implementation.
+   *
+   * A value of zero indicates that direct region map calls are not available.
+   */
+  l4_addr_t direct_rm;
 } l4re_env_t;
 
 /**

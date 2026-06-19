@@ -33,6 +33,7 @@ class Scheduler;
  */
 namespace L4Re
 {
+  class Direct_rm;
   class Itas;
   struct Dbg_events;
 
@@ -344,5 +345,23 @@ namespace L4Re
      */
     void initial_caps(Cap_entry *first) noexcept
     { _env.caps = first; }
+
+    /**
+     * Task-local direct region mapper implementation.
+     *
+     * \return Direct region mapper address, or `nullptr` if direct region map
+     *         calls are not available.
+     */
+    Direct_rm *direct_rm() const noexcept
+    { return reinterpret_cast<Direct_rm *>(_env.direct_rm); }
+
+    /**
+     * Set the task-local direct region mapper implementation.
+     *
+     * \param rm_addr Direct region mapper address, or `nullptr` to disable
+     *                direct region map calls.
+     */
+    void direct_rm(Direct_rm *rm_addr) noexcept
+    { _env.direct_rm = reinterpret_cast<l4_addr_t>(rm_addr); }
   };
 };
