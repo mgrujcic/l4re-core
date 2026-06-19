@@ -103,6 +103,7 @@ public:
     env->utcb_area(l4_fpage(this->_info.utcbs_start, this->_info.utcbs_log2size, 0));
     env->first_free_utcb(this->_info.utcbs_start + L4_UTCB_OFFSET);
     env->initial_caps(this->_stack.relocate(caps));
+    env->direct_rm(nullptr);
     return env;
   }
 
