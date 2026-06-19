@@ -43,6 +43,9 @@ public:
   L4::Cap<L4Re::Dataspace> memory() const noexcept
   { return _mem; }
 
+  L4::Cap<L4Re::Dataspace> memory_cap() const noexcept
+  { return _mem; }
+
   l4_cap_idx_t client_cap_idx() const noexcept
   { return _client_cap; }
 
@@ -98,8 +101,6 @@ public:
       }
     return -L4_ENOENT;
   }
-
-  static l4_umword_t find_res(L4::Cap<void> const &ds) { return ds.cap(); }
 
   Region_map();
   virtual ~Region_map() {}

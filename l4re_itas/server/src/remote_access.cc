@@ -19,27 +19,17 @@ static l4_ret_t pagein(l4_addr_t addr, bool with_write, bool with_exec)
 {
   if (l4_trunc_page(addr) != last_pfn)
     {
-      // Get read-only access to region map. Needs to be stored in variable to
-      // retain read-lock until end of scope!
-      auto rm = Global::local_rm->read_access();
+      addr &= ~7ul;
+      addr |= with_write ? 2 : 0;
+      addr |= with_exec  ? 4 : 0;
 
-      Region_map::Node node = rm->find(addr);
-      if (!node)
-        return -L4_ENOENT;
-
-      if (!(  node->second.flags()
-            & (L4Re::Rm::F::Kernel | L4Re::Rm::F::Reserved)))
-        {
-          addr &= ~7ul;
-          addr |= with_write ? 2 : 0;
-          addr |= with_exec  ? 4 : 0;
-          L4::Ipc::Opt<L4::Ipc::Snd_fpage> fp;
-          // We could split op_page_fault function to avoid the find in
-          // there which we just did.
-          l4_ret_t ret = Global::local_rm->op_page_fault(0, addr, 0, fp);
-          if (ret)
-            return ret;
-        }
+      L4::Ipc::Opt<L4::Ipc::Snd_fpage> fp;
+      // Use the RM page-fault operation instead of accessing an internal map
+      // node. The operation performs lookup and mapping under the RM lock.
+      l4_ret_t ret = Global::local_rm->op_page_fault(0, addr, 0, fp);
+      // Kernel and reserved regions are already accessible without paging in.
+      if (ret && ret != -L4_ENODEV)
+        return ret;
 
       last_pfn = l4_trunc_page(addr);
     }

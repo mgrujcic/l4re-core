@@ -110,6 +110,11 @@ public:
   typedef typename Tree::Rev_iterator Rev_iterator;
   typedef typename Tree::Const_rev_iterator Const_rev_iterator;
 
+  Region_map(l4_addr_t start, l4_addr_t end) noexcept : _start(start), _end(end) {}
+
+  l4_addr_t min_addr() const noexcept { return _start; }
+  l4_addr_t max_addr() const noexcept { return _end; }
+
   Iterator begin() noexcept { return _rm.begin(); }
   Const_iterator begin() const noexcept { return _rm.begin(); }
   Iterator end() noexcept { return _rm.end(); }
@@ -119,90 +124,6 @@ public:
   Const_iterator area_begin() const noexcept { return _am.begin(); }
   Iterator area_end() noexcept { return _am.end(); }
   Const_iterator area_end() const noexcept { return _am.end(); }
-  Node area_find(Key_type const &c) const noexcept { return _am.find_node(c); }
-
-  l4_addr_t min_addr() const noexcept { return _start; }
-  l4_addr_t max_addr() const noexcept { return _end; }
-
-  Region_map(l4_addr_t start, l4_addr_t end) noexcept : _start(start), _end(end) {}
-
-  Node find(Key_type const &key) const noexcept
-  {
-    Node n = _rm.find_node(key);
-    if (!n)
-      return Node();
-
-    // 'find' should find any region overlapping with the searched one, the
-    // caller should check for further requirements
-    if (0)
-      if (!n->first.contains(key))
-        return Node();
-
-    return n;
-  }
-
-  Node lower_bound(Key_type const &key) const noexcept
-  {
-    Node n = _rm.lower_bound_node(key);
-    return n;
-  }
-
-  Node lower_bound_area(Key_type const &key) const noexcept
-  {
-    Node n = _am.lower_bound_node(key);
-    return n;
-  }
-
-  l4_addr_t attach_area(l4_addr_t addr, unsigned long size,
-                        L4Re::Rm::Flags flags = L4Re::Rm::Flags(0),
-                        unsigned char align = L4_PAGESHIFT) noexcept
-  {
-    if (size < 2)
-      return L4_INVALID_ADDR;
-
-    Region c;
-
-    if (!(flags & L4Re::Rm::F::Search_addr))
-      {
-        c = Region(addr, addr + size - 1);
-        Node r = _am.find_node(c);
-        if (r)
-          return L4_INVALID_ADDR;
-      }
-
-    while (flags & L4Re::Rm::F::Search_addr)
-      {
-        if (addr < min_addr() || (addr + size - 1) > max_addr())
-          addr = min_addr();
-
-        addr = find_free(addr, max_addr(), size, align, flags);
-        if (addr == L4_INVALID_ADDR)
-          return L4_INVALID_ADDR;
-
-        c = Region(addr, addr + size - 1);
-        Node r = _am.find_node(c);
-        if (!r)
-          break;
-
-        if (r->first.end() >= max_addr())
-          return L4_INVALID_ADDR;
-
-        addr = r->first.end() + 1;
-      }
-
-    if (_am.insert(c, Hdlr(typename Hdlr::Dataspace(), 0, 0, flags.region_flags())).second == 0)
-      return addr;
-
-    return L4_INVALID_ADDR;
-  }
-
-  bool detach_area(l4_addr_t addr) noexcept
-  {
-    if (_am.remove(addr))
-      return false;
-
-    return true;
-  }
 
   void *attach(void *addr, unsigned long size, Hdlr const &hdlr,
                L4Re::Rm::Flags attach_flags = L4Re::Rm::Flags(0),
@@ -278,6 +199,34 @@ public:
     return L4_INVALID_PTR;
   }
 
+  int detach(l4_addr_t addr, unsigned long size, unsigned flags,
+             l4_addr_t &start, l4_addr_t &rsize,
+             l4_cap_idx_t &mem_cap) noexcept
+  {
+    Region r;
+    Hdlr h;
+    int err = detach(reinterpret_cast<void *>(addr), size, flags, &r, &h);
+    if (err < 0)
+      {
+        start = rsize = 0;
+        mem_cap = L4_INVALID_CAP;
+        return err;
+      }
+
+    if (r.invalid())
+      {
+        start = rsize = 0;
+        mem_cap = L4_INVALID_CAP;
+        return -L4_ENOENT;
+      }
+
+    start = r.start();
+    rsize = r.size();
+    mem_cap = h.client_cap_idx();
+    return err;
+  }
+
+private:
   int detach(void *addr, unsigned long sz, unsigned flags,
              Region *reg, Hdlr *hdlr) noexcept
   {
@@ -285,7 +234,7 @@ public:
     Region dr(a, a + sz - 1);
     Region res(~0UL, 0);
 
-    Node r = find(dr);
+    Node r = find_node(dr);
     if (!r)
       return -L4_ENOENT;
 
@@ -310,7 +259,7 @@ public:
         if (reg)
           *reg = g;
 
-        if (find(dr))
+        if (find_node(dr))
           return Rm::Detached_ds | Rm::Detach_again;
         else
           return Rm::Detached_ds;
@@ -333,7 +282,7 @@ public:
           *hdlr = Hdlr();
         if (reg)
           *reg = Region(g.start(), dr.end());
-        if (find(dr))
+        if (find_node(dr))
           return Rm::Kept_ds | Rm::Detach_again;
         else
           return Rm::Kept_ds;
@@ -356,7 +305,7 @@ public:
         if (reg)
           *reg = Region(dr.start(), g.end());
 
-        if (find(dr))
+        if (find_node(dr))
           return Rm::Kept_ds | Rm::Detach_again;
         else
           return Rm::Kept_ds;
@@ -395,6 +344,232 @@ public:
       }
 
     return -L4_ENOENT;
+  }
+
+public:
+  l4_addr_t attach_area(l4_addr_t addr, unsigned long size,
+                        L4Re::Rm::Flags flags = L4Re::Rm::Flags(0),
+                        unsigned char align = L4_PAGESHIFT) noexcept
+  {
+    if (size < 2)
+      return L4_INVALID_ADDR;
+
+    Region c;
+
+    if (!(flags & L4Re::Rm::F::Search_addr))
+      {
+        c = Region(addr, addr + size - 1);
+        Node r = _am.find_node(c);
+        if (r)
+          return L4_INVALID_ADDR;
+      }
+
+    while (flags & L4Re::Rm::F::Search_addr)
+      {
+        if (addr < min_addr() || (addr + size - 1) > max_addr())
+          addr = min_addr();
+
+        addr = find_free(addr, max_addr(), size, align, flags);
+        if (addr == L4_INVALID_ADDR)
+          return L4_INVALID_ADDR;
+
+        c = Region(addr, addr + size - 1);
+        Node r = _am.find_node(c);
+        if (!r)
+          break;
+
+        if (r->first.end() >= max_addr())
+          return L4_INVALID_ADDR;
+
+        addr = r->first.end() + 1;
+      }
+
+    if (_am.insert(c, Hdlr(typename Hdlr::Dataspace(), 0, 0, flags.region_flags())).second == 0)
+      return addr;
+
+    return L4_INVALID_ADDR;
+  }
+
+  bool detach_area(l4_addr_t addr) noexcept
+  {
+    if (_am.remove(addr))
+      return false;
+
+    return true;
+  }
+
+private:
+  // Find the mapped region that overlaps the given range.
+  Node find_node(Key_type const &key) const noexcept
+  {
+    Node n = _rm.find_node(key);
+    if (!n)
+      return Node();
+
+    // 'find' should find any region overlapping with the searched one, the
+    // caller should check for further requirements
+    if (0)
+      if (!n->first.contains(key))
+        return Node();
+
+    return n;
+  }
+
+  // Find the reserved area that overlaps the given range.
+  Node area_find_node(Key_type const &key) const noexcept
+  { return _am.find_node(key); }
+
+public:
+  l4_ret_t find(l4_addr_t &addr, unsigned long &size,
+                L4Re::Rm::Flags &flags, L4Re::Rm::Offset &offset,
+                L4::Cap<L4Re::Dataspace> &m) const noexcept
+  {
+    L4Re::Rm::Flags flag_area { 0 };
+
+    // FIXME: Define the behaviour for zero-sized ranges and ranges whose end
+    // address overflows, then validate them here.
+    Region query(addr, addr + size - 1);
+    Node r = find_node(query);
+    if (!r)
+      {
+        r = area_find_node(query);
+        if (!r)
+          return -L4_ENOENT;
+        flag_area = L4Re::Rm::F::In_area;
+      }
+
+    addr = r->first.start();
+    size = r->first.end() + 1 - addr;
+
+    flags = r->second.flags() | flag_area;
+    offset = r->second.offset();
+    m = r->second.memory_cap();
+    return L4_EOK;
+  }
+
+  l4_ret_t page_fault(l4_umword_t addr,
+                      typename Hdlr::Map_result &map_res) const noexcept
+  {
+    bool need_w = addr & 2;
+    bool need_x = addr & 4;
+
+    Node n = find_node(addr);
+
+    if (!n || !n->second.memory())
+      return -L4_ENOMEM;
+
+    if (!(n->second.flags() & L4Re::Rm::F::W) && need_w)
+      return -L4_EACCESS;
+
+    if (!(n->second.flags() & L4Re::Rm::F::X) && need_x)
+      return -L4_EACCESS;
+
+    // Artificial page handling can reach entries that a real page fault would
+    // not use. Avoid map operations that cannot succeed for those entries.
+    if (n->second.flags() & (L4Re::Rm::F::Kernel | L4Re::Rm::F::Reserved))
+      return -L4_ENODEV;
+
+    if (n->second.map(addr, n->first, need_w, &map_res))
+      return -L4_ENOMEM;
+
+    return L4_EOK;
+  }
+
+  l4_ret_t get_info(l4_addr_t addr, char *name, unsigned name_capacity,
+                    unsigned &name_len,
+                    L4Re::Rm::Offset &backing_offset) const noexcept
+  {
+#ifdef CONFIG_L4RE_REGION_INFO
+    if (!name || name_capacity == 0)
+      return -L4_EINVAL;
+
+    Node r = find_node(Region(addr));
+    if (!r)
+      return -L4_ENOENT;
+
+    backing_offset = r->first.backing_offset();
+    unsigned i;
+    char const *src = r->first.name();
+    unsigned src_len = r->first.name_len();
+    for (i = 0; i < src_len && i < name_capacity - 1; ++i)
+      name[i] = src[i];
+
+    name_len = i + 1;
+    name[i] = '\0';
+    return L4_EOK;
+#else
+    (void)addr;
+    (void)name;
+    (void)name_capacity;
+    (void)name_len;
+    (void)backing_offset;
+    return -L4_ENOSYS;
+#endif
+  }
+
+  l4_ret_t get_regions(l4_addr_t addr, L4Re::Rm::Region *regions,
+                       unsigned max) const noexcept
+  {
+    if (!regions && max)
+      return -L4_EINVAL;
+
+    unsigned num = 0;
+    while (num < max)
+      {
+        Node r = lower_bound(Region(addr));
+        if (!r)
+          break;
+
+        L4Re::Rm::Region &out = regions[num++];
+        out.start = r->first.start();
+        out.end = r->first.end();
+        out.flags = r->second.flags();
+
+        if (out.end >= max_addr())
+          break;
+
+        addr = out.end + 1;
+      }
+
+    return num;
+  }
+
+  l4_ret_t get_areas(l4_addr_t addr, L4Re::Rm::Area *areas,
+                     unsigned max) const noexcept
+  {
+    if (!areas && max)
+      return -L4_EINVAL;
+
+    unsigned num = 0;
+    while (num < max)
+      {
+        Node r = lower_bound_area(Region(addr));
+        if (!r)
+          break;
+
+        L4Re::Rm::Area &out = areas[num++];
+        out.start = r->first.start();
+        out.end = r->first.end();
+
+        if (out.end >= max_addr())
+          break;
+
+        addr = out.end + 1;
+      }
+
+    return num;
+  }
+
+  Node lower_bound(Key_type const &key) const noexcept
+  {
+    Node n = _rm.lower_bound_node(key);
+    return n;
+  }
+
+  Node lower_bound_area(Key_type const &key) const noexcept
+  {
+    Node n = _am.lower_bound_node(key);
+    return n;
   }
 
   l4_addr_t find_free(l4_addr_t start, l4_addr_t end, l4_addr_t size,

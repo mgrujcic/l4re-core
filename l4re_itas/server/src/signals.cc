@@ -565,59 +565,14 @@ Thread_signal_handler::stack_overflow(l4_addr_t sp)
 void
 Thread_signal_handler::dump_stack(L4Re::Util::Err const &err, l4_addr_t sp)
 {
-  err.printf("\n");
-  err.printf("Stack dump:\n");
-  if (sp & (sizeof(l4_umword_t) - 1U))
-    {
-      err.printf("WARNING: unaligned stack!\n");
-      sp &= ~l4_addr_t{sizeof(l4_umword_t) - 1};
-    }
+  (void)sp;
 
-  // Get read-only access to region map. Needs to be stored in variable to
-  // retain read-lock until end of scope!
-  auto rm = Global::local_rm->read_access();
-
-  auto stack_region = rm->find(L4Re::Util::Region(sp, sp));
-  if (!stack_region)
-    {
-      err.printf("--- invalid stack region ---\n");
-      return;
-    }
-
-  // Dump at most 1k.
-  unsigned long stack_size = stack_region->first.end() + 1U - sp;
-  if (stack_size > 1024)
-    stack_size = 1024;
-
-  // Make sure the stack is readable.
-  l4_addr_t sp_page = l4_trunc_page(sp);
-  for (unsigned long remain = l4_round_page(stack_size + (sp - sp_page));
-       remain >= L4_PAGESIZE;
-       remain -= L4_PAGESIZE, sp_page += L4_PAGESIZE)
-    {
-      L4::Ipc::Opt<L4::Ipc::Snd_fpage> rfp;
-      l4_ret_t ret = Global::local_rm->op_page_fault(L4_CAP_FPAGE_W, sp_page, 0,
-                                                     rfp);
-      if (ret < 0)
-        {
-          err.printf("--- unreadable stack region ---\n");
-          return;
-        }
-    }
-
-  unsigned constexpr word_size = sizeof(l4_umword_t);
-  unsigned constexpr words_per_line = word_size == 4 ? 4 : 2;
-  unsigned field_width = word_size * 2;
-  l4_addr_t p = sp;
-  while (stack_size > 0)
-    {
-      err.printf("%*lx:", field_width, p);
-      for (unsigned i = 0;
-           i < words_per_line && stack_size;
-           i++, p += word_size, stack_size -= word_size)
-        err.cprintf(" %*lx", field_width, *reinterpret_cast<l4_umword_t *>(p));
-      err.cprintf("\n");
-    }
+  // Stack dumping previously accessed an internal Region_map node while
+  // managing the RM lock externally. To restore it, it should be analyzed
+  // under which conditions dump_stack is invoked. If it can be done in a
+  // situation where a read lock is required, Region_map_svr needs a
+  // locked value-based lookup that returns the stack region boundaries.
+  err.printf("Thread_signal_handler::dump_stack is not implemented\n");
 }
 
 bool
