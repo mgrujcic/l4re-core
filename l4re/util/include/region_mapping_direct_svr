@@ -1,0 +1,124 @@
+// vi:set ft=cpp: -*- Mode: C++ -*-
+/**
+ * \internal
+ * \file
+ * \brief Direct-call region mapper server template.
+ */
+#pragma once
+
+#include <l4/sys/types.h>
+#include <l4/re/rm>
+#include <l4/re/rm_direct.h>
+#include <l4/re/util/region_mapping>
+
+namespace L4Re { namespace Util {
+
+template<typename DERIVED, typename Dbg>
+struct Rm_direct_server : L4Re::Direct_rm
+{
+private:
+  DERIVED *rm() noexcept { return static_cast<DERIVED *>(this); }
+  DERIVED const *rm() const noexcept { return static_cast<DERIVED const *>(this); }
+
+public:
+  l4_ret_t
+  direct_attach(l4_addr_t &start,
+                unsigned long size,
+                L4Re::Rm::Flags flags,
+                L4::Cap<L4Re::Dataspace> mem,
+                L4Re::Rm::Offset offs,
+                unsigned char align,
+                l4_cap_idx_t client_cap_idx,
+                char const *name,
+                unsigned name_len,
+                L4Re::Rm::Offset backing_offset) noexcept override
+  {
+    typename DERIVED::Dataspace ds;
+
+    if (!(flags & (Rm::F::Reserved | Rm::F::Kernel)))
+      {
+        // TODO: Validate and convert the dataspace as Rm_server::op_attach()
+        // does. This currently requires an assignable DERIVED::Dataspace.
+        ds = mem;
+      }
+
+    size = l4_round_page(size);
+    l4_addr_t s = l4_trunc_page(start);
+
+    if (size < L4_PAGESIZE)
+      return -L4_EINVAL;
+
+    Rm::Region_flags r_flags = flags.region_flags();
+    Rm::Attach_flags a_flags = flags.attach_flags();
+
+    typename DERIVED::Region_handler handler(ds, client_cap_idx, offs, r_flags);
+
+    s = l4_addr_t(rm()->attach(reinterpret_cast<void *>(s), size,
+                               handler, a_flags, align,
+                               name, name_len, backing_offset));
+
+    if (s == L4_INVALID_ADDR)
+      return -L4_EADDRNOTAVAIL;
+
+    start = s;
+    return L4_EOK;
+  }
+
+  l4_ret_t
+  direct_detach(l4_addr_t addr,
+                unsigned long size,
+                unsigned flags,
+                l4_addr_t &start,
+                l4_addr_t &rsize,
+                l4_cap_idx_t &mem_cap) noexcept override
+  {
+    return rm()->detach(addr, size, flags, start, rsize, mem_cap);
+  }
+
+  l4_ret_t
+  direct_reserve_area(l4_addr_t &start,
+                      unsigned long size,
+                      Rm::Flags flags,
+                      unsigned char align) noexcept override
+  {
+    start = rm()->attach_area(start, size, flags, align);
+    if (start == L4_INVALID_ADDR)
+      return -L4_EADDRNOTAVAIL;
+
+    return L4_EOK;
+  }
+
+  l4_ret_t
+  direct_free_area(l4_addr_t addr) noexcept override
+  {
+    if (!rm()->detach_area(addr))
+      return -L4_ENOENT;
+
+    return L4_EOK;
+  }
+
+  l4_ret_t
+  direct_find(l4_addr_t &addr,
+              unsigned long &size,
+              Rm::Offset &offset,
+              Rm::Flags &flags,
+              L4::Cap<L4Re::Dataspace> &mem) noexcept override
+  {
+    if constexpr (!DERIVED::Have_find)
+      return -L4_EPERM;
+    else
+      return rm()->find(addr, size, flags, offset, mem);
+  }
+
+  l4_ret_t
+  direct_get_info(l4_addr_t addr,
+                  char *name,
+                  unsigned name_capacity,
+                  unsigned &name_len,
+                  Rm::Offset &backing_offset) noexcept override
+  {
+    return rm()->get_info(addr, name, name_capacity, name_len, backing_offset);
+  }
+};
+
+}}
