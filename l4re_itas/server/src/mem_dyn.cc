@@ -27,8 +27,11 @@ extern char __executable_start[];
 size_t umalloc_area_granularity = 64 * L4_PAGESIZE;
 
 #if defined(CONFIG_MMU)
-static constexpr size_t Malloc_area_size = 64UL << 20;
-static l4_addr_t umalloc_start = reinterpret_cast<l4_addr_t>(__executable_start)
+// Exposed so the signal pager can recognize and forward faults in the ITAS
+// heap while an application thread is executing a direct RM operation.
+
+extern size_t const Malloc_area_size = 64UL << 20;
+l4_addr_t umalloc_start = reinterpret_cast<l4_addr_t>(__executable_start)
                                  + 0x100000;
 static l4_addr_t umalloc_pos;
 #endif
@@ -56,7 +59,9 @@ void *umalloc_area_create(size_t area_size) noexcept
   if (err < 0)
     return err_msg("Failed to allocate memory", area_size, err);
 
-  L4Re::Rm::Flags flags(L4Re::Rm::F::RW);
+  // Map eagerly so application threads cannot fault on the ITAS heap while
+  // executing a direct RM operation.
+  L4Re::Rm::Flags flags(L4Re::Rm::F::RW | L4Re::Rm::F::Eager_map);
 
 #if defined(CONFIG_MMU)
   // Make sure we did not exhaust our reserved virtual memory area. We cannot
@@ -75,7 +80,7 @@ void *umalloc_area_create(size_t area_size) noexcept
 #endif
 
   // Attach the memory.
-  err = L4Re::Env::env()->rm()->attach(&start, area_size, flags,
+  err = Global::remote_rm->attach(&start, area_size, flags,
                                        L4::Ipc::make_cap_rw(ds.get()),
                                        0, L4_PAGESHIFT,
                                        L4::Cap<L4::Task>::Invalid,
@@ -102,6 +107,7 @@ void *umalloc_area_create(size_t area_size) noexcept
 #if defined(CONFIG_MMU)
 static void init()
 {
+  // This early initializer may run before Global::remote_rm is initialized.
   long err = L4Re::Env::env()->rm()
     ->reserve_area(&umalloc_start, Malloc_area_size, L4Re::Rm::F::Search_addr);
   if (err < 0)

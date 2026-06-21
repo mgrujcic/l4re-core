@@ -17,6 +17,7 @@ extern char const **__environ;
 
 namespace Global
 {
+  L4::Cap<L4Re::Rm> remote_rm(L4::Cap_base::No_init);
   L4::Cap<L4Re::Mem_alloc> allocator(L4::Cap_base::No_init);
   cxx::Static_container<Region_map_svr> local_rm;
   cxx::Static_container<Cap_alloc> cap_alloc;
@@ -43,6 +44,7 @@ namespace Global
       }
 
     L4Re::Env *env = const_cast<L4Re::Env*>(L4Re::Env::env());
+    remote_rm = env->rm();
     cap_alloc.construct(env->first_free_cap());
     env->first_free_cap(env->first_free_cap() + Global::Max_local_rm_caps);
     L4::Cap<L4Re::Mem_alloc> obj = env->mem_alloc();

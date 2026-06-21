@@ -126,6 +126,17 @@ Thread_signal_handler::Thread_signal_handler(Signal_manager *mgr,
   _altstack.ss_size = 0;
 }
 
+extern char __executable_start[];
+extern char _end[];
+
+static bool in_itas_image(l4_umword_t addr)
+{
+  l4_addr_t start = reinterpret_cast<l4_addr_t>(__executable_start);
+  l4_addr_t end = l4_round_page(reinterpret_cast<l4_addr_t>(_end));
+
+  return addr >= start && addr < end;
+}
+
 l4_ret_t
 Thread_signal_handler::op_page_fault(L4::Pager::Rights rights, l4_umword_t addr,
                                      l4_umword_t pc,
@@ -133,6 +144,25 @@ Thread_signal_handler::op_page_fault(L4::Pager::Rights rights, l4_umword_t addr,
 {
   // If the page fault could not be resolved, the fault will come back again as
   // exception IPC.
+
+  bool forward_to_remote_rm = in_itas_image(addr);
+
+  // Faults in the ITAS binary image, including its data section, can happen
+  // while application threads execute memory-management operations with the
+  // local RM lock held. Forward these faults to the upstream pager instead of
+  // re-entering the local RM fault path.
+  //
+  // TODO: This should be handled by having Moe eagerly map the ITAS code and
+  // data sections when loading ITAS.
+  if (L4_UNLIKELY(forward_to_remote_rm))
+    {
+      L4::Ipc::Snd_fpage rfp;
+      return l4_error(L4::cap_reinterpret_cast<L4::Pager>(L4Re::Env::env()->rm())
+                      ->page_fault(addr, pc,
+                                   L4::Ipc::Rcv_fpage::mem(0, L4_WHOLE_ADDRESS_SPACE),
+                                   rfp));
+    }
+
   return Global::local_rm->op_page_fault(rights, addr, pc, fp);
 }
 
