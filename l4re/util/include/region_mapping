@@ -157,7 +157,10 @@ public:
    * Find a mapped region or reserved area without exposing a map node.
    *
    * Mapped regions take precedence over reserved areas. For a reserved area,
-   * F::In_area is set and the dataspace-related result fields are invalid.
+   * F::In_area is set, `offset` is zero, and `client_cap_idx` is invalid.
+   * For a mapped region, `client_cap_idx` is the capability index originally
+   * supplied by the client, not a capability retained internally by the
+   * region-map implementation.
    */
   l4_ret_t find_info(Key_type const &key, Region &region,
                      L4Re::Rm::Flags &flags, L4Re::Rm::Offset &offset,

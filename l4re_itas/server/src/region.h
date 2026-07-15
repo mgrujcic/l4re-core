@@ -208,19 +208,6 @@ class Region_map_svr
 : public L4::Epiface_t<Region_map_svr, Region_map_interface>
 {
 public:
-  class Read_access
-  {
-    Region_map const &_rm;
-    Rw_lock_read_scope _read_scope;
-
-  public:
-    explicit Read_access(Region_map const &rm, Rw_lock &lock)
-    : _rm(rm), _read_scope(lock)
-    {}
-
-    Region_map const *operator->() const { return &_rm; }
-  };
-
   void init() { _region_map.init(); }
   void init_cow();
 
@@ -268,9 +255,6 @@ public:
     return _region_map.attach(addr, size, handler, flags.attach_flags(), align,
                               name, name_len, backing_offset);
   }
-
-  Read_access read_access() const
-  { return Read_access(_region_map, _lock); }
 
   l4_ret_t add_rescue_jump(l4_addr_t pc_begin, l4_addr_t pc_end,
                            l4_addr_t rescue_pc)
@@ -414,5 +398,3 @@ private:
   Region_map _region_map;
   mutable Rw_lock _lock;
 };
-
-

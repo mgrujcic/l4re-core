@@ -113,23 +113,18 @@ public:
     if (size == 0)
       return -L4_EINVAL;
 
-    Rm::Flags flag_area { 0 };
+    Region region;
+    l4_cap_idx_t client_cap_idx;
+    l4_ret_t err = rm()->find_info(Region(addr, addr + size - 1), region,
+                                    flags, offset, client_cap_idx);
+    if (err < 0)
+      return err;
 
-    typename DERIVED::Node r = rm()->find(Region(addr, addr + size -1));
-    if (!r)
-      {
-        r = rm()->area_find(Region(addr, addr + size - 1));
-        if (!r)
-          return -L4_ENOENT;
-        flag_area = Rm::F::In_area;
-      }
-
-    addr = r->first.start();
-    size = r->first.end() + 1 - addr;
-
-    flags = r->second.flags() | flag_area;
-    offset = r->second.offset();
-    m = L4::Cap<L4Re::Dataspace>(r->second.client_cap_idx());
+    addr = region.start();
+    size = region.size();
+    // This client-supplied capability index no longer identifies the attached
+    // dataspace if the client deletes or reuses the original capability slot.
+    m = L4::Cap<L4Re::Dataspace>(client_cap_idx);
     return L4_EOK;
   }
 
