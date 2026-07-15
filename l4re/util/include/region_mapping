@@ -107,6 +107,16 @@ public:
   typedef typename Tree::Key_type   Key_type;
   typedef Hdlr Region_handler;
 
+  enum class Page_fault_failure : unsigned char
+  {
+    None,
+    No_region,
+    Write_access,
+    Execute_access,
+    Invalid_region,
+    Mapping,
+  };
+
   typedef typename Tree::Iterator Iterator;
   typedef typename Tree::Const_iterator Const_iterator;
   typedef typename Tree::Rev_iterator Rev_iterator;
@@ -627,6 +637,48 @@ public:
   {
     if (_rescue_map.remove(Region(pc)))
       return -L4_ENOENT;
+    return L4_EOK;
+  }
+
+  l4_ret_t page_fault(l4_umword_t addr,
+                      typename Hdlr::Map_result &map_result,
+                      Page_fault_failure &failure) const noexcept
+  {
+    bool need_w = addr & 2;
+    bool need_x = addr & 4;
+
+    Node n = find(addr);
+    if (!n)
+      {
+        failure = Page_fault_failure::No_region;
+        return -L4_ENOMEM;
+      }
+
+    if (!(n->second.flags() & L4Re::Rm::F::W) && need_w)
+      {
+        failure = Page_fault_failure::Write_access;
+        return -L4_EACCESS;
+      }
+
+    if (!(n->second.flags() & L4Re::Rm::F::X) && need_x)
+      {
+        failure = Page_fault_failure::Execute_access;
+        return -L4_EACCESS;
+      }
+
+    if (n->second.flags() & (L4Re::Rm::F::Kernel | L4Re::Rm::F::Reserved))
+      {
+        failure = Page_fault_failure::Invalid_region;
+        return -L4_ENODEV;
+      }
+
+    if (l4_ret_t err = n->second.map(addr, n->first, need_w, &map_result))
+      {
+        failure = Page_fault_failure::Mapping;
+        return err;
+      }
+
+    failure = Page_fault_failure::None;
     return L4_EOK;
   }
 

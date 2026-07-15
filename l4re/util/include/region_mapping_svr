@@ -271,54 +271,45 @@ public:
   {
     Dbg(Dbg::Server).printf("page fault: %lx pc=%lx\n", addr, pc);
 
-    bool need_w = addr & 2;
-    bool need_x = addr & 4;
-
-    typename DERIVED::Node n = rm()->find(addr);
-
-    if (!n)
-      {
-        Dbg(Dbg::Warn, "rm").printf("unhandled %s page fault at 0x%lx pc=0x%lx\n",
-                                    need_w ? "write" :
-                                    need_x ? "instruction" : "read", addr, pc);
-        // generate exception
-        return -L4_ENOMEM;
-      }
-
-    if (!(n->second.flags() & L4Re::Rm::F::W) && need_w)
-      {
-        Dbg(Dbg::Warn, "rm").printf("write page fault in readonly region at 0x%lx pc=0x%lx\n",
-                                    addr, pc);
-        // generate exception
-        return -L4_EACCESS;
-      }
-
-    if (!(n->second.flags() & L4Re::Rm::F::X) && need_x)
-      {
-        Dbg(Dbg::Warn, "rm").printf("instruction page fault in non-exec region at 0x%lx pc=0x%lx\n",
-                                    addr, pc);
-        // generate exception
-        return -L4_EACCESS;
-      }
-
-    // This check is optional but avoids doing a map operation that will not
-    // work. We shall never get here from a page-fault but only from
-    // artificial page handling.
-    if (n->second.flags() & (L4Re::Rm::F::Kernel | L4Re::Rm::F::Reserved))
-      {
-        Dbg(Dbg::Warn, "rm").printf("page fault handling in kernel-memory provided region or reserved region at 0x%lx pc=0x%lx\n",
-                                    addr, pc);
-        // generate exception
-        return -L4_ENODEV;
-      }
-
+    using Failure = typename DERIVED::Page_fault_failure;
     typename DERIVED::Region_handler::Map_result map_res;
-    if (int err = n->second.map(addr, n->first, need_w, &map_res))
+    Failure failure;
+    l4_ret_t err = rm()->page_fault(addr, map_res, failure);
+    if (err < 0)
       {
-        Dbg(Dbg::Warn, "rm").printf("mapping for page fault failed with error %d at 0x%lx pc=0x%lx\n",
-                                    err, addr, pc);
-        // generate exception
-        return -L4_ENOMEM;
+        switch (failure)
+          {
+          case Failure::No_region:
+            Dbg(Dbg::Warn, "rm").printf(
+              "unhandled %s page fault at 0x%lx pc=0x%lx\n",
+              addr & 2 ? "write" : addr & 4 ? "instruction" : "read",
+              addr, pc);
+            break;
+          case Failure::Write_access:
+            Dbg(Dbg::Warn, "rm").printf(
+              "write page fault in readonly region at 0x%lx pc=0x%lx\n",
+              addr, pc);
+            break;
+          case Failure::Execute_access:
+            Dbg(Dbg::Warn, "rm").printf(
+              "instruction page fault in non-exec region at 0x%lx pc=0x%lx\n",
+              addr, pc);
+            break;
+          case Failure::Invalid_region:
+            Dbg(Dbg::Warn, "rm").printf(
+              "page fault handling in kernel-memory provided region or "
+              "reserved region at 0x%lx pc=0x%lx\n", addr, pc);
+            break;
+          case Failure::Mapping:
+            Dbg(Dbg::Warn, "rm").printf(
+              "mapping for page fault failed with error %d at 0x%lx "
+              "pc=0x%lx\n", static_cast<int>(err), addr, pc);
+            return -L4_ENOMEM;
+          case Failure::None:
+            break;
+          }
+
+        return err;
       }
 
     pager_set_result(&fp, map_res);
