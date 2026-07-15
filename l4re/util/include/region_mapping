@@ -174,6 +174,39 @@ public:
     return L4_EOK;
   }
 
+  l4_ret_t get_info(l4_addr_t addr, char *name, unsigned name_capacity,
+                    unsigned &name_len,
+                    L4Re::Rm::Offset &backing_offset) const noexcept
+  {
+#ifdef CONFIG_L4RE_REGION_INFO
+    if (!name || name_capacity == 0)
+      return -L4_EINVAL;
+
+    Node n = find(Region(addr));
+    if (!n)
+      return -L4_ENOENT;
+
+    backing_offset = n->first.backing_offset();
+    char const *src = n->first.name();
+    unsigned src_len = n->first.name_len();
+    unsigned i;
+    for (i = 0; i < src_len && i < name_capacity - 1; ++i)
+      name[i] = src[i];
+
+    name_len = i + 1;
+    name[i] = '\0';
+    return L4_EOK;
+#else
+    (void)addr;
+    (void)name;
+    (void)name_capacity;
+    (void)name_len;
+    (void)backing_offset;
+    return -L4_ENOSYS;
+#endif
+  }
+
+private:
   Node lower_bound(Key_type const &key) const noexcept
   {
     Node n = _rm.lower_bound_node(key);
@@ -184,6 +217,61 @@ public:
   {
     Node n = _am.lower_bound_node(key);
     return n;
+  }
+
+public:
+  l4_ret_t get_regions(l4_addr_t addr, L4Re::Rm::Region *regions,
+                       unsigned max) const noexcept
+  {
+    if (!regions && max)
+      return -L4_EINVAL;
+
+    unsigned num = 0;
+    while (num < max)
+      {
+        Node n = lower_bound(Region(addr));
+        if (!n)
+          break;
+
+        L4Re::Rm::Region &region = regions[num++];
+        region.start = n->first.start();
+        region.end = n->first.end();
+        region.flags = n->second.flags();
+
+        if (region.end >= max_addr())
+          break;
+
+        addr = region.end + 1;
+      }
+
+    return num;
+  }
+
+  l4_ret_t get_areas(l4_addr_t addr, L4Re::Rm::Area *areas,
+                     unsigned max) const noexcept
+  {
+    if (!areas && max)
+      return -L4_EINVAL;
+
+    unsigned num = 0;
+    while (num < max)
+      {
+        Node n = lower_bound_area(Region(addr));
+        if (!n)
+          break;
+
+        L4Re::Rm::Area &area = areas[num++];
+        area.start = n->first.start();
+        area.end = n->first.end();
+        area.flags = n->second.flags();
+
+        if (area.end >= max_addr())
+          break;
+
+        addr = area.end + 1;
+      }
+
+    return num;
   }
 
   bool add_area(Region const &region, L4Re::Rm::F::Region_flags region_flags)
