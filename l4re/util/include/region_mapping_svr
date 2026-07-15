@@ -156,20 +156,7 @@ public:
     if (size == 0 || aligned_addr + size - 1 < aligned_addr)
       return -L4_EINVAL;
 
-    Region r;
-    typename DERIVED::Region_handler h;
-    int err = rm()->detach(reinterpret_cast<void*>(aligned_addr), size, flags,
-                           &r, &h);
-    if (err < 0)
-      return err;
-
-    if (r.invalid())
-      return -L4_ENOENT;
-
-    start = r.start();
-    rsize = r.size();
-    mem_cap = h.client_cap_idx();
-    return err;
+    return rm()->detach(aligned_addr, size, flags, start, rsize, mem_cap);
   }
 
   /**

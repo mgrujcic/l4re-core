@@ -329,6 +329,34 @@ public:
     return L4_INVALID_PTR;
   }
 
+  /**
+   * Detach a region without exposing the stored region handler.
+   *
+   * The output arguments describe the detached range and its original client
+   * capability index. They are cleared if the operation fails.
+   */
+  int detach(l4_addr_t addr, unsigned long size, unsigned flags,
+             l4_addr_t &start, l4_addr_t &rsize,
+             l4_cap_idx_t &client_cap_idx) noexcept
+  {
+    Region region;
+    Hdlr handler;
+    int err = detach(reinterpret_cast<void *>(addr), size, flags, &region,
+                     &handler);
+    if (err < 0 || region.invalid())
+      {
+        start = rsize = 0;
+        client_cap_idx = L4_INVALID_CAP;
+        return err < 0 ? err : -L4_ENOENT;
+      }
+
+    start = region.start();
+    rsize = region.size();
+    client_cap_idx = handler.client_cap_idx();
+    return err;
+  }
+
+private:
   int detach(void *addr, unsigned long sz, unsigned flags,
              Region *reg, Hdlr *hdlr) noexcept
   {
@@ -457,6 +485,7 @@ public:
     return -L4_ENOENT;
   }
 
+public:
   l4_addr_t find_free(l4_addr_t start, l4_addr_t end, l4_addr_t size,
                       unsigned char align, L4Re::Rm::Flags attach_flags) const noexcept;
 
