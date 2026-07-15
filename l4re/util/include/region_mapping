@@ -143,6 +143,37 @@ public:
     return n;
   }
 
+  /**
+   * Find a mapped region or reserved area without exposing a map node.
+   *
+   * Mapped regions take precedence over reserved areas. For a reserved area,
+   * F::In_area is set and the dataspace-related result fields are invalid.
+   */
+  l4_ret_t find_info(Key_type const &key, Region &region,
+                     L4Re::Rm::Flags &flags, L4Re::Rm::Offset &offset,
+                     l4_cap_idx_t &client_cap_idx) const noexcept
+  {
+    Node n = find(key);
+    if (n)
+      {
+        region = n->first;
+        flags = n->second.flags();
+        offset = n->second.offset();
+        client_cap_idx = n->second.client_cap_idx();
+        return L4_EOK;
+      }
+
+    n = area_find(key);
+    if (!n)
+      return -L4_ENOENT;
+
+    region = n->first;
+    flags = n->second.flags() | L4Re::Rm::F::In_area;
+    offset = 0;
+    client_cap_idx = L4_INVALID_CAP;
+    return L4_EOK;
+  }
+
   Node lower_bound(Key_type const &key) const noexcept
   {
     Node n = _rm.lower_bound_node(key);
