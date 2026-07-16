@@ -1,0 +1,80 @@
+// vi:set ft=cpp: -*- Mode: C++ -*-
+/**
+ * \internal
+ * \file
+ * \brief Direct-call region mapper server template.
+ */
+/*
+ * (c) 2026 Kernkonzept GmbH.
+ *
+ * License: see LICENSE.spdx (in this directory or the directories above)
+ */
+#pragma once
+
+#include <l4/re/rm_direct.h>
+#include <l4/re/util/region_mapping_ops>
+
+namespace L4Re { namespace Util {
+
+template<typename DERIVED>
+struct Rm_direct_server : L4Re::Direct_rm
+{
+private:
+  DERIVED *rm() noexcept
+  { return static_cast<DERIVED *>(this); }
+
+public:
+  l4_ret_t
+  direct_attach(l4_addr_t &start, unsigned long size, Rm::Flags flags,
+                L4::Cap<L4Re::Dataspace> mem, Rm::Offset offs,
+                unsigned char align, l4_cap_idx_t client_cap_idx,
+                char const *name, unsigned name_len,
+                Rm::Offset backing_offset) noexcept override
+  {
+    return Rm_operations<DERIVED>::attach(
+      rm(), start, size, flags, mem, offs, align, client_cap_idx,
+      name, name_len, backing_offset);
+  }
+
+  l4_ret_t
+  direct_detach(l4_addr_t addr, unsigned long size, unsigned flags,
+                l4_addr_t &start, l4_addr_t &rsize,
+                l4_cap_idx_t &mem_cap) noexcept override
+  {
+    return Rm_operations<DERIVED>::detach(
+      rm(), addr, size, flags, start, rsize, mem_cap);
+  }
+
+  l4_ret_t
+  direct_reserve_area(l4_addr_t &start, unsigned long size, Rm::Flags flags,
+                      unsigned char align) noexcept override
+  {
+    return Rm_operations<DERIVED>::reserve_area(
+      rm(), start, size, flags, align);
+  }
+
+  l4_ret_t
+  direct_free_area(l4_addr_t addr) noexcept override
+  {
+    return Rm_operations<DERIVED>::free_area(rm(), addr);
+  }
+
+  l4_ret_t
+  direct_find(l4_addr_t &addr, unsigned long &size, Rm::Offset &offset,
+              Rm::Flags &flags,
+              L4::Cap<L4Re::Dataspace> &mem) noexcept override
+  {
+    return Rm_operations<DERIVED>::find(
+      rm(), addr, size, flags, offset, mem);
+  }
+
+  l4_ret_t
+  direct_get_info(l4_addr_t addr, char *name, unsigned name_capacity,
+                  unsigned &name_len,
+                  Rm::Offset &backing_offset) noexcept override
+  {
+    return rm()->get_info(addr, name, name_capacity, name_len, backing_offset);
+  }
+};
+
+}}
