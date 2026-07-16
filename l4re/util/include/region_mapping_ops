@@ -99,6 +99,38 @@ struct Rm_operations
 
     return rm->detach(aligned_addr, size, flags, start, rsize, mem_cap);
   }
+
+  static l4_ret_t
+  reserve_area(DERIVED *rm, l4_addr_t &start, unsigned long size,
+               Rm::Flags flags, unsigned char align)
+  {
+    constexpr auto Known_flags = Rm::F::Search_addr | Rm::F::Kernel
+                               | Rm::F::Reserved;
+    if (flags & ~Known_flags)
+      return -L4_EINVAL;
+
+    if (size == 0 || start + size - 1 < start)
+      return -L4_EINVAL;
+
+    constexpr unsigned Max_align = sizeof(l4_addr_t) * 8 - 1;
+    if (flags & Rm::F::Search_addr && align > Max_align)
+      return -L4_EINVAL;
+
+    start = rm->attach_area(start, size, flags, align);
+    if (start == L4_INVALID_ADDR)
+      return -L4_EADDRNOTAVAIL;
+
+    return L4_EOK;
+  }
+
+  static l4_ret_t
+  free_area(DERIVED *rm, l4_addr_t addr)
+  {
+    if (!rm->detach_area(addr))
+      return -L4_ENOENT;
+
+    return L4_EOK;
+  }
 };
 
 }}

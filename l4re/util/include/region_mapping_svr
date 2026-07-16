@@ -48,10 +48,7 @@ public:
    */
   l4_ret_t op_free_area(L4Re::Rm::Rights, l4_addr_t start)
   {
-    if (!rm()->detach_area(start))
-      return -L4_ENOENT;
-
-    return L4_EOK;
+    return Rm_operations<DERIVED>::free_area(rm(), start);
   }
 
   /**
@@ -100,23 +97,8 @@ public:
   l4_ret_t op_reserve_area(L4Re::Rm::Rights, l4_addr_t &start, unsigned long size,
                            L4Re::Rm::Flags flags, unsigned char align)
   {
-    constexpr auto Known_flags =   Rm::F::Search_addr | Rm::F::Kernel
-                                 | Rm::F::Reserved;
-    if (flags & ~Known_flags)
-      return -L4_EINVAL;
-
-    if (size == 0 || start + size - 1 < start)
-      return -L4_EINVAL;
-
-    constexpr unsigned Max_align = sizeof(l4_addr_t) * 8 - 1;
-    if (flags & Rm::F::Search_addr && align > Max_align)
-      return -L4_EINVAL;
-
-    start = rm()->attach_area(start, size, flags, align);
-    if (start == L4_INVALID_ADDR)
-      return -L4_EADDRNOTAVAIL;
-
-    return L4_EOK;
+    return Rm_operations<DERIVED>::reserve_area(
+      rm(), start, size, flags, align);
   }
 
   /**
