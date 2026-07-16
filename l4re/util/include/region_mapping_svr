@@ -90,22 +90,8 @@ public:
                      l4_addr_t &start, l4_addr_t &rsize,
                      l4_cap_idx_t &mem_cap)
   {
-    start = rsize = 0;
-    mem_cap = L4_INVALID_CAP;
-
-    constexpr unsigned Known_flags =   Rm::Detach_exact | Rm::Detach_overlap;
-    if (flags & ~Known_flags)
-      return -L4_EINVAL;
-
-    if (size == 0)
-      return -L4_EINVAL;
-
-    l4_addr_t aligned_addr = l4_trunc_page(addr);
-    size = l4_round_page(addr - aligned_addr + size);
-    if (size == 0 || aligned_addr + size - 1 < aligned_addr)
-      return -L4_EINVAL;
-
-    return rm()->detach(aligned_addr, size, flags, start, rsize, mem_cap);
+    return Rm_operations<DERIVED>::detach(
+      rm(), addr, size, flags, start, rsize, mem_cap);
   }
 
   /**
