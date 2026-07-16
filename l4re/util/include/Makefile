@@ -19,6 +19,7 @@ EXTRA_TARGET +=      \
   object_registry    \
   poll_timeout_kipclock \
   region_mapping     \
+  region_mapping_ops \
   region_mapping_svr \
   reply_cap_hooks    \
   vcon_svr           \

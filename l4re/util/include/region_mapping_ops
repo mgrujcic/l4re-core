@@ -1,0 +1,82 @@
+// vi:set ft=cpp: -*- Mode: C++ -*-
+/**
+ * \internal
+ * \file
+ * \brief Shared region mapper server operations.
+ */
+/*
+ * (c) 2026 Kernkonzept GmbH.
+ *
+ * License: see LICENSE.spdx (in this directory or the directories above)
+ */
+#pragma once
+
+#include <l4/sys/types.h>
+#include <l4/re/rm>
+
+namespace L4Re { namespace Util {
+
+template<typename DERIVED>
+struct Rm_operations
+{
+  template<typename Dataspace_source>
+  static l4_ret_t
+  attach(DERIVED *rm, l4_addr_t &start, unsigned long size, Rm::Flags flags,
+         Dataspace_source const &ds_source, L4Re::Rm::Offset offs,
+         unsigned char align, l4_cap_idx_t client_cap_idx,
+         char const *name, unsigned name_len,
+         L4Re::Rm::Offset backing_offset)
+  {
+    typename DERIVED::Dataspace ds;
+
+    constexpr auto Known_flags =
+      // Attach_flags
+        Rm::F::Search_addr | Rm::F::In_area | Rm::F::Eager_map
+      | Rm::F::No_eager_map
+      // Region_flags
+      | Rm::F::RWX | Rm::F::Kernel | Rm::F::Pager
+      | Rm::F::Reserved | Rm::F::Private | Rm::F::Anonymous
+      | Rm::F::Caching_mask;
+
+    if (flags & ~Known_flags)
+      return -L4_EINVAL;
+
+    if (!(flags & (Rm::F::Reserved | Rm::F::Kernel | Rm::F::Anonymous)))
+      {
+        if (l4_ret_t err =
+              rm->validate_ds(ds_source, flags.region_flags(), &ds))
+          return err;
+      }
+
+    if (size == 0)
+      return -L4_EINVAL;
+
+    constexpr unsigned Max_align = sizeof(l4_addr_t) * 8 - 1;
+    if (flags & Rm::F::Search_addr && (   align < L4_PAGESHIFT
+                                       || align > Max_align))
+      return -L4_EINVAL;
+
+    size = l4_round_page(size);
+    l4_addr_t normalized_start = l4_trunc_page(start);
+    if (size == 0 || normalized_start + size - 1 < normalized_start)
+      return -L4_EINVAL;
+
+    typename DERIVED::Region_handler handler(ds, client_cap_idx, offs,
+                                             flags.region_flags());
+    if (int err = handler.init(rm, size); err < 0)
+      return err;
+
+    normalized_start =
+      l4_addr_t(rm->attach(reinterpret_cast<void *>(normalized_start), size,
+                           handler, flags.attach_flags(), align, name, name_len,
+                           backing_offset));
+
+    if (normalized_start == L4_INVALID_ADDR)
+      return -L4_EADDRNOTAVAIL;
+
+    start = normalized_start;
+    return L4_EOK;
+  }
+};
+
+}}
