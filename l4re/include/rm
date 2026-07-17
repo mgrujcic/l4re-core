@@ -274,8 +274,7 @@ public:
    */
   l4_ret_t reserve_area(l4_addr_t *start, unsigned long size,
                         Flags flags = Flags(0),
-                        unsigned char align = L4_PAGESHIFT) const noexcept
-  { return reserve_area_t::call(c(), start, size, flags, align); }
+                        unsigned char align = L4_PAGESHIFT) const noexcept;
 
   L4_RPC_NF(l4_ret_t, reserve_area, (L4::Ipc::In_out<l4_addr_t *> start,
                                      unsigned long size,
@@ -305,8 +304,8 @@ public:
                         Flags flags = Flags(0),
                         unsigned char align = L4_PAGESHIFT) const noexcept
   {
-    return reserve_area_t::call(c(), reinterpret_cast<l4_addr_t*>(start), size,
-                                flags, align);
+    return reserve_area(reinterpret_cast<l4_addr_t*>(start), size, flags,
+                        align);
   }
 
   /**
@@ -322,7 +321,9 @@ public:
    *       this operation.
    * \see reserve_area() for more information about areas.
    */
-  L4_RPC(l4_ret_t, free_area, (l4_addr_t addr));
+  l4_ret_t free_area(l4_addr_t addr) const noexcept;
+
+  L4_RPC_NF(l4_ret_t, free_area, (l4_addr_t addr));
 
   L4_RPC_NF(l4_ret_t, attach, (L4::Ipc::In_out<l4_addr_t *> start,
                                unsigned long size, Flags flags,
@@ -669,8 +670,7 @@ public:
    *
    */
   l4_ret_t find(l4_addr_t *addr, unsigned long *size, Offset *offset,
-                L4Re::Rm::Flags *flags, L4::Cap<Dataspace> *m) noexcept
-  { return find_t::call(c(), addr, size, flags, offset, m); }
+                L4Re::Rm::Flags *flags, L4::Cap<Dataspace> *m) noexcept;
 
   L4_RPC_NF(l4_ret_t, find, (L4::Ipc::In_out<l4_addr_t *> addr,
                              L4::Ipc::In_out<unsigned long *> size,
@@ -747,8 +747,12 @@ public:
    * \retval -L4_ENOSYS  Function not available.
    * \retval <0          IPC errors
    */
-  L4_RPC(l4_ret_t, get_info, (l4_addr_t addr, L4::Ipc::String<char> &name,
-                              Offset &backing_offset));
+  L4_RPC_NF(l4_ret_t, get_info, (l4_addr_t addr,
+                                  L4::Ipc::String<char> &name,
+                                  Offset &backing_offset));
+
+  l4_ret_t get_info(l4_addr_t addr, L4::Ipc::String<char> &name,
+                    Offset &backing_offset) const noexcept;
 
   /**
    * Register a rescue jump for a range of program counters.

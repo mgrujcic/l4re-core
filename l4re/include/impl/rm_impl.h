@@ -113,6 +113,33 @@ Rm::detach(l4_addr_t start, unsigned long size, L4::Cap<Dataspace> *mem,
 }
 
 l4_ret_t
+Rm::reserve_area(l4_addr_t *start, unsigned long size, Rm::Flags flags,
+                 unsigned char align) const noexcept
+{
+  return reserve_area_t::call(c(), start, size, flags, align);
+}
+
+l4_ret_t
+Rm::free_area(l4_addr_t addr) const noexcept
+{
+  return free_area_t::call(c(), addr);
+}
+
+l4_ret_t
+Rm::find(l4_addr_t *addr, unsigned long *size, Rm::Offset *offset,
+         L4Re::Rm::Flags *flags, L4::Cap<Dataspace> *m) noexcept
+{
+  return find_t::call(c(), addr, size, flags, offset, m);
+}
+
+l4_ret_t
+Rm::get_info(l4_addr_t addr, L4::Ipc::String<char> &name,
+             Rm::Offset &backing_offset) const noexcept
+{
+  return get_info_t::call(c(), addr, name, backing_offset);
+}
+
+l4_ret_t
 Rm::page_in(l4_addr_t start, unsigned long size, Rm::Region_flags rights,
             L4::Cap<L4::Task> dst) const noexcept
 {
