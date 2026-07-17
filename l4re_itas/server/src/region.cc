@@ -607,6 +607,32 @@ Region_map_svr::op_io_page_fault(L4::Io_pager::Rights,
   return -L4_ENOMEM;
 }
 
+extern char __executable_start[];
+extern char _end[];
+
+bool
+Region_map_svr::is_itas_pc(l4_addr_t pc) noexcept
+{
+  // ITAS is a static PIE, so this range also contains code from all linked
+  // libraries. If ITAS starts using shared libraries, their executable ranges
+  // need to be considered here as well.
+  l4_addr_t start = reinterpret_cast<l4_addr_t>(__executable_start);
+  l4_addr_t end = reinterpret_cast<l4_addr_t>(_end);
+
+  return pc >= start && pc < end;
+}
+
+l4_ret_t
+Region_map_svr::forward_page_fault(l4_addr_t addr, l4_addr_t pc) noexcept
+{
+  L4::Ipc::Snd_fpage fp;
+  auto remote_rm
+    = L4::cap_reinterpret_cast<L4::Pager>(L4Re::Env::env()->rm());
+
+  return l4_error(remote_rm->page_fault(
+    addr, pc, L4::Ipc::Rcv_fpage::mem(0, L4_WHOLE_ADDRESS_SPACE), fp));
+}
+
 /**
  * Thread page fault trampoline.
  *
@@ -634,9 +660,20 @@ L4UTIL_THREAD_CXX_FUNC_INTERRUPT_IMPL(Region_map_svr, thread_pf_handler,
   memcpy(utcb_save, l4_utcb_mr(), num_mr_regs * sizeof(long));
   memcpy(utcb_save + num_mr_regs, l4_utcb_br(), (num_br_regs + 1) * sizeof(long));
 
-  L4::Ipc::Opt<L4::Ipc::Snd_fpage> fp;
-  long res = Global::local_rm->op_page_fault(L4::Pager::Rights(0), addr,
-                                             tramp->state.ip, fp);
+  long res;
+  if (L4_UNLIKELY(is_itas_pc(tramp->state.ip)))
+    {
+      // A direct RM operation may already hold the local RM lock. Resolve
+      // faults raised by ITAS code through the upstream region mapper instead
+      // of re-entering the local one.
+      res = forward_page_fault(addr, tramp->state.ip);
+    }
+  else
+    {
+      L4::Ipc::Opt<L4::Ipc::Snd_fpage> fp;
+      res = Global::local_rm->op_page_fault(L4::Pager::Rights(0), addr,
+                                            tramp->state.ip, fp);
+    }
 
   memcpy(l4_utcb_mr(), utcb_save, num_mr_regs * sizeof(long));
   memcpy(l4_utcb_br(), utcb_save + num_mr_regs, (num_br_regs + 1) * sizeof(long));

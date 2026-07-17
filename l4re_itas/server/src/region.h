@@ -381,6 +381,12 @@ public:
 
   // L4::Pager API
 
+  /** Return whether the faulting instruction belongs to the ITAS runtime. */
+  static bool is_itas_pc(l4_addr_t pc) noexcept;
+
+  /** Resolve a fault through the upstream region mapper. */
+  static l4_ret_t forward_page_fault(l4_addr_t addr, l4_addr_t pc) noexcept;
+
   l4_ret_t op_page_fault(L4::Pager::Rights rights, l4_umword_t addr,
                          l4_umword_t pc, L4::Ipc::Opt<L4::Ipc::Snd_fpage> &fp)
   {

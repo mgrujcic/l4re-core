@@ -209,6 +209,9 @@ Thread_signal_handler::op_page_fault(L4::Pager::Rights rights, l4_umword_t addr,
 {
   // If the page fault could not be resolved, the fault will come back again as
   // exception IPC.
+  if (L4_UNLIKELY(Region_map_svr::is_itas_pc(pc)))
+    return Region_map_svr::forward_page_fault(addr, pc);
+
   return Global::local_rm->op_page_fault(rights, addr, pc, fp);
 }
 
