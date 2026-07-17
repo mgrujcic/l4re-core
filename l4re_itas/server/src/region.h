@@ -13,7 +13,9 @@
 #include <l4/cxx/ref_ptr>
 #include <l4/re/dataspace>
 #include <l4/re/debug>
+#include <l4/re/rm_direct.h>
 #include <l4/re/shared_cap>
+#include <l4/re/util/region_mapping_direct_svr>
 #include <l4/re/util/region_mapping_svr>
 #include <l4/sys/cxx/ipc_epiface>
 #include <l4/sys/exception>
@@ -132,10 +134,24 @@ using Region_map_interface =
 
 class Region_map
 : public L4Re::Util::Region_map<Region_handler, cxx::New_allocator>,
-  public L4Re::Util::Rm_server<Region_map, Dbg>
+  public L4Re::Util::Rm_server<Region_map, Dbg>,
+  public L4Re::Util::Rm_direct_server<Region_map>
 {
 private:
   typedef L4Re::Util::Region_map<Region_handler, cxx::New_allocator> Base;
+
+  l4_ret_t retain_ds(l4_cap_idx_t client_cap_idx,
+                     Ds_cap_references::Ds_cap_ref *ds)
+  {
+    // Keep an ITAS-owned reference so the underlying capability remains valid
+    // until the region is detached.
+    Ds_cap_references::Ds_cap_ref ref = _ds_cap_refs.lookup(client_cap_idx);
+    if (!ref)
+      return -L4_ENOMEM;
+
+    *ds = cxx::move(ref);
+    return L4_EOK;
+  }
 
 #ifdef CONFIG_MMU
   /// Size of pool for anonymous memory allocations
@@ -154,21 +170,23 @@ public:
   enum { Have_find = true };
 
   l4_ret_t validate_ds(L4::Ipc::Snd_fpage const &ds_cap,
-                              L4Re::Rm::Region_flags,
-                              Ds_cap_references::Ds_cap_ref *ds)
+                       L4Re::Rm::Region_flags,
+                       Ds_cap_references::Ds_cap_ref *ds)
   {
     if (!ds_cap.local_id_received())
       return -L4_ENOENT;
 
-    // We received a local capability index, get it with cap.base(). Get an
-    // ITAS holding reference to the cap slot so that the underlying capapility
-    // does not vanish until the region is detached.
-    Ds_cap_references::Ds_cap_ref ref = _ds_cap_refs.lookup(ds_cap.base());
-    if (!ref)
-      return -L4_ENOMEM;
+    return retain_ds(ds_cap.base(), ds);
+  }
 
-    *ds = cxx::move(ref);
-    return L4_EOK;
+  l4_ret_t validate_ds(L4::Cap<L4Re::Dataspace> const &ds_cap,
+                       L4Re::Rm::Region_flags,
+                       Ds_cap_references::Ds_cap_ref *ds)
+  {
+    if (!ds_cap.is_valid())
+      return -L4_ENOENT;
+
+    return retain_ds(ds_cap.cap(), ds);
   }
 
   Region_map();
@@ -205,7 +223,8 @@ private:
 };
 
 class Region_map_svr
-: public L4::Epiface_t<Region_map_svr, Region_map_interface>
+: public L4::Epiface_t<Region_map_svr, Region_map_interface>,
+  public L4Re::Direct_rm
 {
 public:
   void init() { _region_map.init(); }
@@ -385,6 +404,65 @@ public:
     Rw_lock_read_scope scope(_lock);
     _region_map.debug_dump(function);
     return 0;
+  }
+
+  // L4Re::Direct_rm API
+
+  l4_ret_t
+  direct_attach(l4_addr_t &start, unsigned long size,
+                L4Re::Rm::Flags flags, L4::Cap<L4Re::Dataspace> mem,
+                L4Re::Rm::Offset offs, unsigned char align,
+                l4_cap_idx_t client_cap_idx, char const *name,
+                unsigned name_len,
+                L4Re::Rm::Offset backing_offset) noexcept override
+  {
+    Rw_lock_write_scope scope(_lock);
+    return _region_map.direct_attach(start, size, flags, mem, offs, align,
+                                     client_cap_idx, name, name_len,
+                                     backing_offset);
+  }
+
+  l4_ret_t
+  direct_detach(l4_addr_t addr, unsigned long size, unsigned flags,
+                l4_addr_t &start, l4_addr_t &rsize,
+                l4_cap_idx_t &mem_cap) noexcept override
+  {
+    Rw_lock_write_scope scope(_lock);
+    return _region_map.direct_detach(addr, size, flags, start, rsize, mem_cap);
+  }
+
+  l4_ret_t
+  direct_reserve_area(l4_addr_t &start, unsigned long size,
+                      L4Re::Rm::Flags flags,
+                      unsigned char align) noexcept override
+  {
+    Rw_lock_write_scope scope(_lock);
+    return _region_map.direct_reserve_area(start, size, flags, align);
+  }
+
+  l4_ret_t direct_free_area(l4_addr_t addr) noexcept override
+  {
+    Rw_lock_write_scope scope(_lock);
+    return _region_map.direct_free_area(addr);
+  }
+
+  l4_ret_t
+  direct_find(l4_addr_t &addr, unsigned long &size,
+              L4Re::Rm::Offset &offset, L4Re::Rm::Flags &flags,
+              L4::Cap<L4Re::Dataspace> &mem) noexcept override
+  {
+    Rw_lock_read_scope scope(_lock);
+    return _region_map.direct_find(addr, size, offset, flags, mem);
+  }
+
+  l4_ret_t
+  direct_get_info(l4_addr_t addr, char *name, unsigned name_capacity,
+                  unsigned &name_len,
+                  L4Re::Rm::Offset &backing_offset) noexcept override
+  {
+    Rw_lock_read_scope scope(_lock);
+    return _region_map.direct_get_info(addr, name, name_capacity, name_len,
+                                       backing_offset);
   }
 
   l4_ret_t page_in(l4_addr_t min_addr, l4_addr_t max_addr,
