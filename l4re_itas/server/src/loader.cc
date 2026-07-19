@@ -48,6 +48,7 @@ struct Entry_data
   l4_addr_t stack;
   l4_umword_t ex_regs_flags;
   L4::Cap<L4Re::Rm> rm;
+  L4Re::Direct_rm *direct_rm;
 };
 
 static Loader *__loader;
@@ -266,6 +267,7 @@ L4Re_app_model::add_env()
   e.rm(__loader_entry.rm);
   e.main_thread(app_thread);
   e.itas(sigmgr.obj_cap());
+  e.direct_rm(__loader_entry.direct_rm);
 
   return _stack.push(e);
 }
@@ -356,6 +358,19 @@ bool Loader::start(L4::Cap<L4Re::Dataspace> bin, l4re_aux_t *aux)
   L4Re::chkcap(dispatcher.register_obj(Global::local_rm.get()),
                "l4re_itas: could not register Rm");
   __loader_entry.rm = Global::local_rm->obj_cap();
+
+  // A direct RM write operation in thread A may hold the local RM lock while
+  // the ITAS server thread handles a regular page fault from thread B and
+  // waits for that lock. If thread A then faults in ITAS code, its fault also
+  // waits for the busy server thread and the threads deadlock. Page-fault
+  // trampolines avoid the dependency on the server thread by handling the
+  // fault in thread A itself. Faults from ITAS code are forwarded to the
+  // upstream RM, which does not need the local RM lock. Thread A can therefore
+  // finish the direct operation and release the lock so thread B can proceed.
+  __loader_entry.direct_rm
+    = Global::has_pf_tramp
+      ? static_cast<L4Re::Direct_rm *>(Global::local_rm.get())
+      : nullptr;
 
   L4Re::chkcap(dispatcher.register_obj(&sigmgr),
                "l4re_itas: could not register Signal_manager");
