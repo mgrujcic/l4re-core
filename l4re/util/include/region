@@ -1,0 +1,80 @@
+// -*- Mode: C++ -*-
+// vim:ft=cpp
+/**
+ * \file
+ * \brief Region descriptor used by region maps.
+ */
+/*
+ * (c) 2008-2009 Adam Lackorzynski <adam@os.inf.tu-dresden.de>,
+ *               Alexander Warg <warg@os.inf.tu-dresden.de>,
+ *               Björn Döbel <doebel@os.inf.tu-dresden.de>
+ *     economic rights: Technische Universität Dresden (Germany)
+ *
+ * License: see LICENSE.spdx (in this directory or the directories above)
+ */
+
+#pragma once
+
+#include <l4/sys/types.h>
+#include <l4/re/rm>
+
+namespace L4Re { namespace Util {
+
+class Region
+{
+private:
+  l4_addr_t _start, _end;
+#ifdef CONFIG_L4RE_REGION_INFO
+  char _dbg_name[40]; // Not a 0-terminating string
+  unsigned char _dbg_name_len = 0;
+  static_assert(sizeof(_dbg_name) < 256);
+  Rm::Offset _dbg_backing_offset = 0;
+#endif
+
+public:
+  Region() noexcept : _start(~0UL), _end(~0UL) {}
+  Region(l4_addr_t addr) noexcept : _start(addr), _end(addr) {}
+  Region(l4_addr_t start, l4_addr_t end) noexcept
+    : _start(start), _end(end) {}
+  Region(l4_addr_t start, l4_addr_t end,
+         char const *name, unsigned name_len,
+         Rm::Offset backing_offset) noexcept
+    : _start(start), _end(end)
+  {
+#ifdef CONFIG_L4RE_REGION_INFO
+    _dbg_name_len = name_len > sizeof(_dbg_name)
+                    ? sizeof(_dbg_name) : name_len;
+    for (unsigned i = 0; i < _dbg_name_len; ++i)
+      _dbg_name[i] = name[i];
+
+    _dbg_backing_offset = backing_offset;
+#else
+    (void)name;
+    (void)name_len;
+    (void)backing_offset;
+#endif
+ }
+  l4_addr_t start() const noexcept { return _start; }
+  l4_addr_t end() const noexcept { return _end; }
+  unsigned long size() const noexcept { return end() - start() + 1; }
+  bool invalid() const noexcept { return _start == ~0UL && _end == ~0UL; }
+  bool operator < (Region const &o) const noexcept
+  { return end() < o.start(); }
+  bool contains(Region const &o) const noexcept
+  { return o.start() >= start() && o.end() <= end(); }
+  bool operator == (Region const &o) const noexcept
+  { return o.start() == start() && o.end() == end(); }
+  ~Region() noexcept {}
+
+#ifdef CONFIG_L4RE_REGION_INFO
+  char const *name() const { return _dbg_name; }
+  unsigned char name_len() const { return _dbg_name_len; }
+  Rm::Offset backing_offset() const { return _dbg_backing_offset; }
+#else
+  char const *name() const { return "N/A"; }
+  unsigned char name_len() const { return 3; }
+  Rm::Offset backing_offset() const { return 0; }
+#endif
+};
+
+}}
