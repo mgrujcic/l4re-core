@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <l4/re/util/region>
 #include <l4/sys/types.h>
 
 /**
@@ -17,6 +18,37 @@ class Skip_list_region_map
 {
   static constexpr unsigned Max_height = 20;
 
+  struct Region_node;
+
+  // TODO: Consider cache-line-rounded node classes with height-sized link
+  // storage to reduce tower memory without requiring a second allocation.
+  struct Forward_links
+  {
+    Region_node *next[Max_height] = {};
+  };
+
+  struct List_head
+  {
+    Forward_links links;
+  };
+
+  struct Region_node
+  {
+    L4Re::Util::Region range;
+    unsigned char height;
+    Forward_links links;
+    Hdlr handler;
+
+    Region_node(L4Re::Util::Region const &range, unsigned char height,
+                Hdlr const &handler) noexcept
+    : range(range), height(height), handler(handler)
+    {}
+  };
+
+  using Region_allocator = Alloc<Region_node>;
+
+  List_head _region_head;
+  Region_allocator _region_alloc;
   l4_addr_t _start;
   l4_addr_t _end;
 
