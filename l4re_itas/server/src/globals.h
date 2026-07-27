@@ -28,7 +28,7 @@ namespace Global
 
   using Cap_alloc
     = L4Re::Cap_alloc_t<L4Re::Util::Counting_cap_alloc<
-        L4Re::Util::Counter<unsigned char>,
+        L4Re::Util::Counter_atomic<unsigned char>,
         L4Re::Util::Dbg>>;
 
   extern L4::Cap<L4Re::Mem_alloc> allocator;
