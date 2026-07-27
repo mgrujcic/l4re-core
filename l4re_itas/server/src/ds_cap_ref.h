@@ -9,6 +9,8 @@
 #include <l4/cxx/avl_map>
 #include <l4/re/dataspace>
 
+#include "lock.h"
+
 /**
  * Utility class to hold ITAS-owned capability slots for application dataspace
  * capabilities.
@@ -161,6 +163,18 @@ protected:
   void release(L4::Cap<L4Re::Dataspace> itas_cap);
 
 private:
+  void take_locked(L4::Cap<L4Re::Dataspace> itas_cap);
+
+  /**
+   * Protects both capability indices and their logical reference counts.
+   *
+   * For performance analysis, compare against a benchmark-only variant that
+   * retains an independent ITAS capability for each attach. Such a variant
+   * avoids the shared indices and this lock at the cost of increased
+   * capability-slot pressure, providing a simple way to test whether
+   * serialized capability retention materially limits performance.
+   */
+  Mutex _lock;
   Cap_table _caps;
   App_cap_index _app_cap_index;
 };

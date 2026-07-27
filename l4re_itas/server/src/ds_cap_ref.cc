@@ -16,7 +16,7 @@ inline void *operator new (size_t s, cxx::Nothrow const &) noexcept
 inline void operator delete (void *p, cxx::Nothrow const &) noexcept
 { return free(p); }
 
-void Ds_cap_references::take(L4::Cap<L4Re::Dataspace> itas_cap)
+void Ds_cap_references::take_locked(L4::Cap<L4Re::Dataspace> itas_cap)
 {
   auto slot = _caps.find_node(itas_cap);
   assert(slot);
@@ -24,8 +24,16 @@ void Ds_cap_references::take(L4::Cap<L4Re::Dataspace> itas_cap)
   ++const_cast<App_cap_slot &>(slot->second).refcnt;
 }
 
+void Ds_cap_references::take(L4::Cap<L4Re::Dataspace> itas_cap)
+{
+  Mutex_guard guard(_lock);
+  take_locked(itas_cap);
+}
+
 void Ds_cap_references::release(L4::Cap<L4Re::Dataspace> itas_cap)
 {
+  Mutex_guard guard(_lock);
+
   auto slot = _caps.find_node(itas_cap);
   assert(slot);
 
@@ -41,6 +49,8 @@ void Ds_cap_references::release(L4::Cap<L4Re::Dataspace> itas_cap)
 
 Ds_cap_references::Ds_cap_ref Ds_cap_references::lookup(l4_cap_idx_t app_cap)
 {
+  Mutex_guard guard(_lock);
+
   L4::Cap<L4Re::Dataspace> itas_cap;
 
   // Maybe we know this capability already...
@@ -53,7 +63,7 @@ Ds_cap_references::Ds_cap_ref Ds_cap_references::lookup(l4_cap_idx_t app_cap)
       // the same object.
       if (itas_cap.is_equal(L4::Cap<L4Re::Dataspace>(app_cap)))
         {
-          take(itas_cap);
+          take_locked(itas_cap);
           return Ds_cap_ref(this, itas_cap);
         }
 
