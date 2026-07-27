@@ -7,7 +7,9 @@
  */
 #include "region.h"
 #include "globals.h"
+#include "lock.h"
 #include <stdlib.h>
+#include <l4/umalloc/umalloc.h>
 #include <l4/sys/kip.h>
 #include <l4/sys/compiler.h>
 #include <l4/crtn/initpriorities.h>
@@ -25,6 +27,25 @@ namespace
   };
 
   cxx::Static_container<Cap_storage> cap_storage;
+
+  /*
+   * libumalloc is used during early startup before capability allocation is
+   * available. Install the callbacks only after this mutex has been explicitly
+   * constructed; allocation before then is single-threaded.
+   */
+  cxx::Static_container<Mutex> heap_mutex;
+
+  void lock_heap() noexcept
+  { heap_mutex->lock(); }
+
+  void unlock_heap() noexcept
+  { heap_mutex->unlock(); }
+
+  umalloc_lock_ops const heap_lock_ops
+  {
+    lock_heap,
+    unlock_heap,
+  };
 }
 
 namespace Global
@@ -61,6 +82,12 @@ namespace Global
     cap_alloc.construct(Global::Max_local_rm_caps, &cap_storage->storage,
                         env->first_free_cap(), &cap_storage->dbg);
     env->first_free_cap(env->first_free_cap() + Global::Max_local_rm_caps);
+
+    // Mutex construction allocates its semaphore capability from cap_alloc and
+    // must therefore happen after cap_alloc is initialized.
+    heap_mutex.construct();
+    umalloc_set_lock_ops(&heap_lock_ops);
+
     L4::Cap<L4Re::Mem_alloc> obj = env->mem_alloc();
 
     if (!obj.is_valid())
