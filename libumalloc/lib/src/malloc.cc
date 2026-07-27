@@ -25,9 +25,9 @@
  * possibly merged with the adjacent free blocks to limit the fragmentation.
  * For simplicity, heap areas are never disposed, even if entirely free.
  *
- * \note The current implementation is NOT thread-safe. If the user wants to
- *       use this allocator concurrently, they need to deploy their custom
- *       mutual exclusion mechanism around the public calls to the allocator.
+ * \note The current implementation is NOT thread-safe by itself. Users may
+ *       register custom mutual exclusion callbacks with
+ *       #umalloc_set_lock_ops() before using the allocator concurrently.
  *
  * \note The current implementation does not use any run-time assertions
  *       (although such assertions could be useful to detect memory corruption
@@ -46,6 +46,47 @@
 #include <l4/cxx/numeric>
 #include <l4/cxx/type_traits>
 #include <l4/umalloc/umalloc.h>
+
+namespace {
+
+umalloc_lock_ops const *lock_ops;
+
+/**
+ * Hold the user-provided lock while accessing allocator metadata.
+ *
+ * Keep the operations used for unlocking so a matching pair is used even if
+ * locking is reconfigured in violation of the umalloc_set_lock_ops() contract.
+ */
+class Allocator_guard
+{
+public:
+  Allocator_guard() noexcept
+  : _lock_ops(lock_ops)
+  {
+    if (_lock_ops)
+      _lock_ops->lock();
+  }
+
+  ~Allocator_guard()
+  {
+    if (_lock_ops)
+      _lock_ops->unlock();
+  }
+
+  Allocator_guard(Allocator_guard const &) = delete;
+  Allocator_guard &operator = (Allocator_guard const &) = delete;
+
+private:
+  umalloc_lock_ops const *_lock_ops;
+};
+
+}
+
+void
+umalloc_set_lock_ops(umalloc_lock_ops const *ops) noexcept
+{
+  lock_ops = ops;
+}
 
 namespace umalloc {
 
@@ -1003,7 +1044,12 @@ static void *realloc(void *ptr, size_t size)
  */
 void *malloc(size_t size)
 {
-  auto ptr = umalloc::alloc(size);
+  void *ptr;
+  {
+    Allocator_guard guard;
+    ptr = umalloc::alloc(size);
+  }
+
   if (!ptr)
     errno = ENOMEM;
 
@@ -1020,7 +1066,12 @@ void *malloc(size_t size)
  */
 void *aligned_alloc(size_t alignment, size_t size)
 {
-  auto ptr = umalloc::alloc(size, alignment);
+  void *ptr;
+  {
+    Allocator_guard guard;
+    ptr = umalloc::alloc(size, alignment);
+  }
+
   if (!ptr)
     errno = ENOMEM;
 
@@ -1035,7 +1086,10 @@ void *aligned_alloc(size_t alignment, size_t size)
 void free(void *ptr)
 {
   if (ptr)
-    umalloc::dealloc(ptr);
+    {
+      Allocator_guard guard;
+      umalloc::dealloc(ptr);
+    }
 }
 
 /**
@@ -1053,7 +1107,11 @@ void *calloc(size_t nmemb, size_t size)
     return nullptr;
 
   auto total_size = nmemb * size;
-  auto ptr = umalloc::alloc(total_size);
+  void *ptr;
+  {
+    Allocator_guard guard;
+    ptr = umalloc::alloc(total_size);
+  }
 
   // According to the specification, the allocated memory is zero-initialized.
   if (ptr)
@@ -1075,12 +1133,16 @@ void *calloc(size_t nmemb, size_t size)
  */
 void *realloc(void *ptr, size_t size)
 {
-  if (!ptr)
-    return malloc(size);
+  void *res;
+  {
+    Allocator_guard guard;
+    // Do not call malloc() for a null pointer because the configured lock does
+    // not have to support recursive acquisition.
+    res = ptr ? umalloc::realloc(ptr, size) : umalloc::alloc(size);
+  }
 
-  ptr = umalloc::realloc(ptr, size);
-  if (!ptr)
+  if (!res)
     errno = ENOMEM;
 
-  return ptr;
+  return res;
 }

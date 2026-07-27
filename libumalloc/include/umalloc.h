@@ -13,9 +13,9 @@
  * #umalloc_area_create() function and provide the #umalloc_area_granularity
  * symbol with a value.
  *
- * \note The current implementation is NOT thread-safe. If the user wants to
- *       use this allocator concurrently, they need to deploy their custom
- *       mutual exclusion mechanism around the public calls to the allocator.
+ * \note The current implementation is NOT thread-safe by itself. Users may
+ *       register custom mutual exclusion callbacks with
+ *       #umalloc_set_lock_ops() before using the allocator concurrently.
  */
 
 #pragma once
@@ -31,6 +31,30 @@ L4_BEGIN_DECLS
  * The allocator only requests the creation of heap areas with this granularity.
  */
 extern size_t umalloc_area_granularity;
+
+/**
+ * Mutual exclusion callbacks for serializing heap operations.
+ *
+ * Both callbacks must be provided and must not use any operation that may
+ * allocate or release heap memory. The allocator may invoke
+ * #umalloc_area_create() while the lock is held.
+ */
+typedef struct umalloc_lock_ops
+{
+  void (*lock)(void);
+  void (*unlock)(void);
+} umalloc_lock_ops;
+
+/**
+ * Configure mutual exclusion callbacks for the allocator.
+ *
+ * \param ops  Lock operations to use, or `NULL` to disable locking.
+ *
+ * This function must only be called while no allocator operation can be in
+ * progress. The supplied object must remain valid until locking is disabled or
+ * a different object is registered.
+ */
+void umalloc_set_lock_ops(umalloc_lock_ops const *ops) L4_NOTHROW;
 
 /**
  * Create a new heap area.
