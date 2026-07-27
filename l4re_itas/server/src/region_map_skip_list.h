@@ -8,6 +8,8 @@
 #include <l4/re/util/region>
 #include <l4/sys/types.h>
 
+#include "lock.h"
+
 /**
  * Region map backed by a skip-list region index.
  *
@@ -24,6 +26,8 @@ class Skip_list_region_map
   // storage to reduce tower memory without requiring a second allocation.
   struct Forward_links
   {
+    /// Protects links during pessimistic traversal and updates.
+    Mutex lock;
     Region_node *next[Max_height] = {};
   };
 
