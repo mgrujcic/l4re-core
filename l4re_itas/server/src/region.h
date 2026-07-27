@@ -217,6 +217,14 @@ private:
   cxx::Result<Ds_alloc> alloc_ds(l4_size_t size);
 
   Ds_cap_references _ds_cap_refs;
+
+  /**
+   * Serializes allocations from the shared shadow-dataspace pool.
+   *
+   * The dataspace, page bitmap, and allocation offset form one pool generation
+   * and must be read and updated together.
+   */
+  Mutex _anon_pool_lock;
   L4Re::Shared_cap<L4Re::Dataspace> _anon_mem;
   Page_bitmap_ptr _anon_page_bm;
   l4_addr_t _anon_offset = 0;

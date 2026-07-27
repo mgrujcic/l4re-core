@@ -557,6 +557,8 @@ Region_map::alloc_anon_mem(l4_size_t size)
     }
 
   size = l4_round_page(size);
+  Mutex_guard guard(_anon_pool_lock);
+
   if (!_anon_mem || size > Ds_pool_size - _anon_offset)
     {
       cxx::Result<Ds_alloc> alloc = alloc_ds(Ds_pool_size);
