@@ -14,6 +14,10 @@
  * Region map backed by a skip-list region index.
  *
  * Regions are stored in a skip-list index. Areas use an independent index.
+ *
+ * Structural locks are always acquired before a region's content lock. Once
+ * the content lock is held, structural locks may be released while accessing
+ * the region handler.
  */
 template<typename Hdlr, template<typename T> class Alloc>
 class Skip_list_region_map
@@ -27,7 +31,7 @@ class Skip_list_region_map
   struct Forward_links
   {
     /// Protects links during pessimistic traversal and updates.
-    Mutex lock;
+    mutable Mutex lock;
     Region_node *next[Max_height] = {};
   };
 
@@ -41,6 +45,15 @@ class Skip_list_region_map
     L4Re::Util::Region range;
     unsigned char height;
     Forward_links links;
+
+    /**
+     * Protects handler access independently of structural traversal.
+     *
+     * Acquire this lock while `links.lock` is held. Future unlinking must
+     * prevent new handoffs and acquire this lock for writing before reclaiming
+     * the node.
+     */
+    mutable Rw_lock content_lock;
     Hdlr handler;
 
     Region_node(L4Re::Util::Region const &range, unsigned char height,
