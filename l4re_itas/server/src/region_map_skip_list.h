@@ -6,6 +6,7 @@
 #pragma once
 
 #include <l4/re/util/region>
+#include <l4/sys/err.h>
 #include <l4/sys/types.h>
 
 #include "lock.h"
@@ -17,7 +18,9 @@
  *
  * Structural locks are always acquired before a region's content lock. Once
  * the content lock is held, structural locks may be released while accessing
- * the region handler.
+ * the range and handler. Traversal may inspect a range while holding the
+ * node's structural lock, so changing a range requires both structural and
+ * content-write protection.
  */
 template<typename Hdlr, template<typename T> class Alloc>
 class Skip_list_region_map
@@ -47,7 +50,7 @@ class Skip_list_region_map
     Forward_links links;
 
     /**
-     * Protects handler access independently of structural traversal.
+     * Protects range and handler access independently of structural traversal.
      *
      * Acquire this lock while `links.lock` is held. Future unlinking must
      * prevent new handoffs and acquire this lock for writing before reclaiming
@@ -69,6 +72,105 @@ class Skip_list_region_map
   l4_addr_t _start;
   l4_addr_t _end;
 
+  class Content_read_guard
+  {
+    Rw_lock *_lock = nullptr;
+
+  public:
+    Content_read_guard() noexcept = default;
+
+    ~Content_read_guard() noexcept
+    {
+      if (_lock)
+        _lock->unlock_read();
+    }
+
+    Content_read_guard(Content_read_guard const &) = delete;
+    Content_read_guard &operator=(Content_read_guard const &) = delete;
+
+    void lock(Rw_lock &lock) noexcept
+    {
+      lock.lock_read();
+      _lock = &lock;
+    }
+  };
+
+  /**
+   * Private RAII handle for a content-read-locked region.
+   */
+  class Locked_region
+  {
+    friend class Skip_list_region_map;
+
+    Content_read_guard _content_guard;
+    Region_node const *_node = nullptr;
+
+    void lock(Region_node const *node) noexcept
+    {
+      _content_guard.lock(node->content_lock);
+      _node = node;
+    }
+
+  public:
+    Locked_region() noexcept = default;
+
+    L4Re::Util::Region const &range() const noexcept
+    { return _node->range; }
+
+    Hdlr const &handler() const noexcept
+    { return _node->handler; }
+  };
+
+  /**
+   * Lock the first mapped region overlapping `query`.
+   *
+   * Traversal holds the current entry's structural lock and acquires the next
+   * entry's structural lock before inspecting it. If traversal advances, the
+   * next entry remains locked while the previous entry is released.
+   *
+   * On a match, the content lock is acquired before structural protection is
+   * released. `locked` then provides access to the content-locked node.
+   */
+  l4_ret_t
+  lock_region(L4Re::Util::Region const &query,
+              Locked_region &locked) const noexcept
+  {
+    Forward_links const *current = &_region_head.links;
+    current->lock.lock();
+
+    for (unsigned level = Max_height; level-- > 0;)
+      for (;;)
+        {
+          Region_node const *next = current->next[level];
+          if (!next)
+            break;
+
+          next->links.lock.lock();
+
+          if (next->range < query)
+            {
+              current->lock.unlock();
+              current = &next->links;
+              continue;
+            }
+
+          if (level == 0 && !(query < next->range))
+            {
+              locked.lock(next);
+
+              current->lock.unlock();
+              next->links.lock.unlock();
+              return L4_EOK;
+            }
+
+          next->links.lock.unlock();
+          break;
+        }
+
+    current->lock.unlock();
+    return -L4_ENOENT;
+  }
+
 protected:
   void set_limits(l4_addr_t start, l4_addr_t end) noexcept
   {
@@ -77,6 +179,9 @@ protected:
   }
 
 public:
+  using Key_type = L4Re::Util::Region;
+  using Region_handler = Hdlr;
+
   Skip_list_region_map(l4_addr_t start, l4_addr_t end) noexcept
   : _start(start), _end(end)
   {}
