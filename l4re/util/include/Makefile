@@ -18,11 +18,11 @@ EXTRA_TARGET +=      \
   name_space_svr     \
   object_registry    \
   poll_timeout_kipclock \
-  region             \
   region_mapping     \
   region_mapping_direct_svr \
   region_mapping_ops \
   region_mapping_svr \
+  region_mapping_types \
   reply_cap_hooks    \
   vcon_svr           \
   video/goos_svr     \

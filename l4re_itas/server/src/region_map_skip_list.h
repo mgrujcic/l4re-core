@@ -5,7 +5,7 @@
  */
 #pragma once
 
-#include <l4/re/util/region>
+#include <l4/re/util/region_mapping_types>
 #include <l4/sys/err.h>
 #include <l4/sys/types.h>
 
@@ -181,6 +181,7 @@ protected:
 public:
   using Key_type = L4Re::Util::Region;
   using Region_handler = Hdlr;
+  using Page_fault_failure = L4Re::Util::Page_fault_failure;
 
   Skip_list_region_map(l4_addr_t start, l4_addr_t end) noexcept
   : _start(start), _end(end)
