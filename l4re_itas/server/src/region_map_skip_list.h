@@ -5,7 +5,9 @@
  */
 #pragma once
 
+#include <l4/cxx/std_alloc>
 #include <l4/re/util/region_mapping_types>
+#include <l4/sys/consts.h>
 #include <l4/sys/err.h>
 #include <l4/sys/types.h>
 
@@ -71,6 +73,49 @@ class Skip_list_region_map
   Region_allocator _region_alloc;
   l4_addr_t _start;
   l4_addr_t _end;
+
+  static unsigned char height_for(l4_addr_t addr) noexcept
+  {
+    unsigned long bits = addr >> L4_PAGESHIFT;
+
+    // Mix page numbers so regularly spaced mappings still produce an
+    // approximately geometric height distribution.
+    bits ^= bits >> 16;
+    bits *= 0x7feb352dUL;
+    bits ^= bits >> 15;
+    bits *= 0x846ca68bUL;
+    bits ^= bits >> 16;
+
+    unsigned char height = 1;
+    while (height < Max_height && (bits & 1UL))
+      {
+        ++height;
+        bits >>= 1;
+      }
+
+    return height;
+  }
+
+  Region_node *
+  make_region_node(L4Re::Util::Region const &range,
+                   Hdlr const &handler) noexcept
+  {
+    Region_node *node = _region_alloc.alloc();
+    if (!node)
+      return nullptr;
+
+    return new (node, cxx::Nothrow())
+      Region_node(range, height_for(range.start()), handler);
+  }
+
+  void free_region_node(Region_node *node) noexcept
+  {
+    if (!node)
+      return;
+
+    node->~Region_node();
+    _region_alloc.free(node);
+  }
 
   class Content_read_guard
   {
