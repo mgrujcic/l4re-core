@@ -189,4 +189,56 @@ public:
 
   l4_addr_t min_addr() const noexcept { return _start; }
   l4_addr_t max_addr() const noexcept { return _end; }
+
+  /**
+   * Resolve a page fault while keeping the region content read-locked.
+   *
+   * The lock keeps the range and handler stable through the mapping
+   * operation.
+   */
+  l4_ret_t
+  page_fault(l4_umword_t addr, typename Hdlr::Map_result &map_result,
+             Page_fault_failure &failure) const noexcept
+  {
+    bool need_w = addr & 2;
+    bool need_x = addr & 4;
+
+    Locked_region locked;
+    if (lock_region(Key_type(addr), locked) < 0)
+      {
+        failure = Page_fault_failure::No_region;
+        return -L4_ENOMEM;
+      }
+
+    Hdlr const &handler = locked.handler();
+    L4Re::Rm::Region_flags flags = handler.flags();
+
+    if (!(flags & L4Re::Rm::F::W) && need_w)
+      {
+        failure = Page_fault_failure::Write_access;
+        return -L4_EACCESS;
+      }
+
+    if (!(flags & L4Re::Rm::F::X) && need_x)
+      {
+        failure = Page_fault_failure::Execute_access;
+        return -L4_EACCESS;
+      }
+
+    if (flags & (L4Re::Rm::F::Kernel | L4Re::Rm::F::Reserved))
+      {
+        failure = Page_fault_failure::Invalid_region;
+        return -L4_ENODEV;
+      }
+
+    if (l4_ret_t err = handler.map(addr, locked.range(), need_w, &map_result))
+      {
+        failure = Page_fault_failure::Mapping;
+        return err;
+      }
+
+    failure = Page_fault_failure::None;
+    return L4_EOK;
+  }
+
 };
