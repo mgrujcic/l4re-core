@@ -386,6 +386,42 @@ class Skip_list_region_map
   }
 
   /**
+   * Unlink and reclaim an adding node after its attach transaction fails.
+   *
+   * Only the attach transaction that inserted `node` may roll it back. Handler
+   * cleanup must be complete and the content-write handle returned by
+   * `insert_region()` must have gone out of scope before this operation starts.
+   * The node remains linked in the adding state, and therefore continues to
+   * reserve its range, until all cleanup is finished.
+   *
+   * Holding every incoming predecessor lock followed by the node's lock rules
+   * out structural users or waiters that could still retain its address. The
+   * node is unlinked while those locks are held, but is not reclaimed until the
+   * guards have released them.
+   */
+  void rollback_region(Region_node *node) noexcept
+  {
+    l4_assert(node);
+
+    {
+      Locked_predecessors position;
+      lock_predecessors(node->range, node->height, position);
+
+      Mutex_guard node_guard(node->links.lock);
+
+      l4_assert(node->state == Region_state::Adding);
+      for (unsigned level = 0; level < node->height; ++level)
+        l4_assert(position.predecessors[level]->next[level] == node);
+
+      for (unsigned level = 0; level < node->height; ++level)
+        position.predecessors[level]->next[level]
+          = node->links.next[level];
+    }
+
+    free_region_node(node);
+  }
+
+  /**
    * Make a successfully initialized adding region visible to readers.
    *
    * The write-locked handle returned by `insert_region()` must have gone out
