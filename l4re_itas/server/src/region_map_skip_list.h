@@ -27,6 +27,13 @@
  * A node's lifecycle state is protected by its structural lock. Adding and
  * deleting nodes remain structurally linked and reserve their ranges, but are
  * invisible to read operations.
+ *
+ * Structural locks retained for an update are acquired from the list head
+ * towards increasing region addresses. Lock coupling never releases an
+ * entry's structural lock before acquiring its successor's lock. Therefore,
+ * an updater that holds every incoming predecessor lock and then the target
+ * node's lock excludes structural users and waiters for that node. Reclaiming
+ * a live node must additionally acquire its content lock for writing.
  */
 template<typename Hdlr, template<typename T> class Alloc>
 class Skip_list_region_map
@@ -153,10 +160,33 @@ class Skip_list_region_map
     }
   };
 
+  class Content_write_guard
+  {
+    Rw_lock *_lock = nullptr;
+
+  public:
+    Content_write_guard() noexcept = default;
+
+    ~Content_write_guard() noexcept
+    {
+      if (_lock)
+        _lock->unlock_write();
+    }
+
+    Content_write_guard(Content_write_guard const &) = delete;
+    Content_write_guard &operator=(Content_write_guard const &) = delete;
+
+    void lock(Rw_lock &lock) noexcept
+    {
+      lock.lock_write();
+      _lock = &lock;
+    }
+  };
+
   /**
    * Private RAII handle for a content-read-locked region.
    */
-  class Locked_region
+  class Locked_region_read
   {
     friend class Skip_list_region_map;
 
@@ -170,7 +200,7 @@ class Skip_list_region_map
     }
 
   public:
-    Locked_region() noexcept = default;
+    Locked_region_read() noexcept = default;
 
     L4Re::Util::Region const &range() const noexcept
     { return _node->range; }
@@ -178,6 +208,181 @@ class Skip_list_region_map
     Hdlr const &handler() const noexcept
     { return _node->handler; }
   };
+
+  /** Private RAII handle for a content-write-locked region. */
+  class Locked_region_write
+  {
+    friend class Skip_list_region_map;
+
+    Content_write_guard _content_guard;
+    Region_node *_node = nullptr;
+
+    void lock(Region_node *node) noexcept
+    {
+      _content_guard.lock(node->content_lock);
+      _node = node;
+    }
+
+  public:
+    Locked_region_write() noexcept = default;
+
+    L4Re::Util::Region const &range() const noexcept
+    { return _node->range; }
+
+    Hdlr &handler() noexcept
+    { return _node->handler; }
+  };
+
+  /**
+   * RAII owner for a bounded set of structural locks.
+   *
+   * Locks are recorded in acquisition order and released in reverse order.
+   * The predecessor traversal is responsible for recording each held lock
+   * only once.
+   */
+  class Structural_lock_set
+  {
+    Forward_links *_locked[Max_height] = {};
+    unsigned char _num_locked = 0;
+
+  public:
+    Structural_lock_set() noexcept = default;
+
+    ~Structural_lock_set() noexcept
+    {
+      while (_num_locked)
+        _locked[--_num_locked]->lock.unlock();
+    }
+
+    Structural_lock_set(Structural_lock_set const &) = delete;
+    Structural_lock_set &operator=(Structural_lock_set const &) = delete;
+
+    /** Record ownership of a lock that the caller already holds. */
+    void add_locked(Forward_links *links) noexcept
+    {
+      _locked[_num_locked++] = links;
+    }
+  };
+
+  /**
+   * Structurally locked predecessors of a region position.
+   */
+  struct Locked_predecessors
+  {
+    Structural_lock_set locks;
+    Forward_links *predecessors[Max_height] = {};
+  };
+
+  /**
+   * Collect and lock the predecessors for `range` up to `height`.
+   *
+   * Levels above `height` use ordinary two-lock coupling. At every lower
+   * level, the final predecessor remains locked. The same predecessor can
+   * serve several levels and is retained only once. Every next node is locked
+   * before its range is inspected, and retained predecessors are encountered
+   * in increasing address order.
+   */
+  void
+  lock_predecessors(L4Re::Util::Region const &range, unsigned char height,
+                    Locked_predecessors &position) noexcept
+  {
+    l4_assert(height > 0 && height <= Max_height);
+
+    Forward_links *current = &_region_head.links;
+    current->lock.lock();
+    bool current_retained = false;
+
+    for (unsigned level = Max_height; level-- > 0;)
+      {
+        for (;;)
+          {
+            Region_node *next = current->next[level];
+            if (!next)
+              break;
+
+            next->links.lock.lock();
+
+            if (next->range < range)
+              {
+                if (!current_retained)
+                  current->lock.unlock();
+
+                current = &next->links;
+                current_retained = false;
+                continue;
+              }
+
+            next->links.lock.unlock();
+            break;
+          }
+
+        if (level < height)
+          {
+            position.predecessors[level] = current;
+            if (!current_retained)
+              {
+                position.locks.add_locked(current);
+                current_retained = true;
+              }
+          }
+      }
+  }
+
+  /** Publish `node` at a validated, structurally locked position. */
+  void
+  publish_region(Region_node *node, Locked_predecessors const &position,
+                 Locked_region_write &locked) noexcept
+  {
+    for (unsigned level = 0; level < node->height; ++level)
+      node->links.next[level] = position.predecessors[level]->next[level];
+
+    // Establish the content-lock handoff before making the node reachable.
+    // The lock cannot contend while the new node is still private.
+    locked.lock(node);
+
+    for (unsigned level = 0; level < node->height; ++level)
+      position.predecessors[level]->next[level] = node;
+  }
+
+  /**
+   * Publish a fully constructed, unlinked node in the adding state.
+   *
+   * The caller allocates the node before this operation takes any list locks.
+   * Forward links in the new node are initialized before any predecessor is
+   * changed. Because every distinct predecessor remains locked, traversal
+   * cannot observe a partially published tower.
+   *
+   * On success, the list owns `node`, which remains invisible to readers but
+   * reserves its range. `locked` keeps its content write-locked after the
+   * structural locks are released, allowing the caller to attach the handler.
+   * The transition to the live state is deliberately left to a later
+   * operation. On failure, `locked` remains unchanged and `node` remains
+   * unlinked and owned by the caller.
+   */
+  l4_ret_t
+  insert_region(Region_node *node, Locked_region_write &locked) noexcept
+  {
+    Locked_predecessors position;
+    lock_predecessors(node->range, node->height, position);
+
+    // The node is not reachable yet. Locking it after its predecessors places
+    // it at its future position in the structural lock order.
+    Mutex_guard node_guard(node->links.lock);
+
+    Region_node *successor = position.predecessors[0]->next[0];
+    if (!successor)
+      {
+        publish_region(node, position, locked);
+        return L4_EOK;
+      }
+
+    Mutex_guard successor_guard(successor->links.lock);
+    if (!(node->range < successor->range))
+      return -L4_EEXIST;
+
+    publish_region(node, position, locked);
+    return L4_EOK;
+  }
 
   /**
    * Lock the first mapped region overlapping `query`.
@@ -193,7 +398,7 @@ class Skip_list_region_map
    */
   l4_ret_t
   lock_region(L4Re::Util::Region const &query,
-              Locked_region &locked) const noexcept
+              Locked_region_read &locked) const noexcept
   {
     Forward_links const *current = &_region_head.links;
     current->lock.lock();
@@ -270,7 +475,7 @@ public:
     bool need_w = addr & 2;
     bool need_x = addr & 4;
 
-    Locked_region locked;
+    Locked_region_read locked;
     if (lock_region(Key_type(addr), locked) < 0)
       {
         failure = Page_fault_failure::No_region;
