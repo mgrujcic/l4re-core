@@ -7,6 +7,7 @@
 
 #include <l4/cxx/std_alloc>
 #include <l4/re/util/region_mapping_types>
+#include <l4/sys/assert.h>
 #include <l4/sys/consts.h>
 #include <l4/sys/err.h>
 #include <l4/sys/types.h>
@@ -382,6 +383,24 @@ class Skip_list_region_map
 
     publish_region(node, position, locked);
     return L4_EOK;
+  }
+
+  /**
+   * Make a successfully initialized adding region visible to readers.
+   *
+   * The write-locked handle returned by `insert_region()` must have gone out
+   * of scope before this operation is called. The adding-region ownership rule
+   * keeps `node` valid without either lock: only the creating attach
+   * transaction may activate or remove it. Changing the state to live is the
+   * attach transaction's linearization point.
+   */
+  void activate_region(Region_node *node) noexcept
+  {
+    l4_assert(node);
+
+    Mutex_guard guard(node->links.lock);
+    l4_assert(node->state == Region_state::Adding);
+    node->state = Region_state::Live;
   }
 
   /**
