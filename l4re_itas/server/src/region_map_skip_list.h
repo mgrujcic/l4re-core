@@ -23,11 +23,22 @@
  * the range and handler. Traversal may inspect a range while holding the
  * node's structural lock, so changing a range requires both structural and
  * content-write protection.
+ *
+ * A node's lifecycle state is protected by its structural lock. Adding and
+ * deleting nodes remain structurally linked and reserve their ranges, but are
+ * invisible to read operations.
  */
 template<typename Hdlr, template<typename T> class Alloc>
 class Skip_list_region_map
 {
   static constexpr unsigned Max_height = 20;
+
+  enum class Region_state : unsigned char
+  {
+    Adding,
+    Live,
+    Deleting,
+  };
 
   struct Region_node;
 
@@ -35,7 +46,7 @@ class Skip_list_region_map
   // storage to reduce tower memory without requiring a second allocation.
   struct Forward_links
   {
-    /// Protects links during pessimistic traversal and updates.
+    /// Protects links, and the containing node's range and lifecycle state.
     mutable Mutex lock;
     Region_node *next[Max_height] = {};
   };
@@ -49,6 +60,7 @@ class Skip_list_region_map
   {
     L4Re::Util::Region range;
     unsigned char height;
+    Region_state state;
     Forward_links links;
 
     /**
@@ -63,7 +75,8 @@ class Skip_list_region_map
 
     Region_node(L4Re::Util::Region const &range, unsigned char height,
                 Hdlr const &handler) noexcept
-    : range(range), height(height), handler(handler)
+    : range(range), height(height), state(Region_state::Adding),
+      handler(handler)
     {}
   };
 
@@ -175,6 +188,8 @@ class Skip_list_region_map
    *
    * On a match, the content lock is acquired before structural protection is
    * released. `locked` then provides access to the content-locked node.
+   * Transitional nodes are invisible to readers. At level zero, traversal
+   * couples past them to find a later live region that also overlaps `query`.
    */
   l4_ret_t
   lock_region(L4Re::Util::Region const &query,
@@ -201,11 +216,18 @@ class Skip_list_region_map
 
           if (level == 0 && !(query < next->range))
             {
-              locked.lock(next);
+              if (next->state == Region_state::Live)
+                {
+                  locked.lock(next);
+
+                  current->lock.unlock();
+                  next->links.lock.unlock();
+                  return L4_EOK;
+                }
 
               current->lock.unlock();
-              next->links.lock.unlock();
-              return L4_EOK;
+              current = &next->links;
+              continue;
             }
 
           next->links.lock.unlock();
