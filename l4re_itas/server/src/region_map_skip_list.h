@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <l4/cxx/avl_map>
 #include <l4/cxx/std_alloc>
 #include <l4/re/util/region_mapping_types>
 #include <l4/sys/assert.h>
@@ -18,6 +19,10 @@
  * Region map backed by a skip-list region index.
  *
  * Regions are stored in a skip-list index. Areas use an independent index.
+ *
+ * The area index is protected by one reader-writer lock. Operations that use
+ * both indices acquire the area lock before any region structural or content
+ * lock.
  *
  * Structural locks are always acquired before a region's content lock. Once
  * the content lock is held, structural locks may be released while accessing
@@ -40,6 +45,21 @@ template<typename Hdlr, template<typename T> class Alloc>
 class Skip_list_region_map
 {
   static constexpr unsigned Max_height = 20;
+
+  class Area_info
+  {
+    L4Re::Rm::Region_flags _flags = L4Re::Rm::Region_flags(0);
+
+  public:
+    Area_info() noexcept = default;
+
+    explicit Area_info(L4Re::Rm::Region_flags flags) noexcept
+    : _flags(flags)
+    {}
+
+    L4Re::Rm::Region_flags flags() const noexcept
+    { return _flags; }
+  };
 
   enum class Region_state : unsigned char
   {
@@ -88,8 +108,61 @@ class Skip_list_region_map
     {}
   };
 
+  using Area_tree = cxx::Avl_map<L4Re::Util::Region, Area_info,
+                                 cxx::Lt_functor, Alloc>;
+
+  class Area_index
+  {
+    mutable Rw_lock _lock;
+    Area_tree _tree;
+
+  public:
+    class Read_access
+    {
+      friend class Area_index;
+
+      Rw_lock_read_scope _guard;
+      Area_tree const &_tree;
+
+      Read_access(Rw_lock &lock, Area_tree const &tree)
+      : _guard(lock), _tree(tree)
+      {}
+
+    public:
+      Read_access(Read_access const &) = delete;
+      Read_access(Read_access &&) = delete;
+      Read_access &operator=(Read_access const &) = delete;
+      Read_access &operator=(Read_access &&) = delete;
+    };
+
+    class Write_access
+    {
+      friend class Area_index;
+
+      Rw_lock_write_scope _guard;
+      Area_tree &_tree;
+
+      Write_access(Rw_lock &lock, Area_tree &tree)
+      : _guard(lock), _tree(tree)
+      {}
+
+    public:
+      Write_access(Write_access const &) = delete;
+      Write_access(Write_access &&) = delete;
+      Write_access &operator=(Write_access const &) = delete;
+      Write_access &operator=(Write_access &&) = delete;
+    };
+
+    Read_access read() const
+    { return Read_access(_lock, _tree); }
+
+    Write_access write()
+    { return Write_access(_lock, _tree); }
+  };
+
   using Region_allocator = Alloc<Region_node>;
 
+  Area_index _areas;
   List_head _region_head;
   Region_allocator _region_alloc;
   l4_addr_t _start;
