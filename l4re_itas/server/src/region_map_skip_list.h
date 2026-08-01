@@ -440,6 +440,47 @@ class Skip_list_region_map
   }
 
   /**
+   * Add a region as one creator-owned attach transaction.
+   *
+   * Allocate before taking structural locks. After insertion, the adding node
+   * reserves its range while its handler is attached under the content-write
+   * lock. No structural lock is held during that potentially long-running
+   * operation.
+   *
+   * The content-write handle leaves scope before either lifecycle transition.
+   * A successfully attached node becomes live; a failed attachment is rolled
+   * back while its range is still reserved.
+   */
+  bool add_region(L4Re::Util::Region const &range,
+                  Hdlr const &handler) noexcept
+  {
+    Region_node *node = make_region_node(range, handler);
+    if (!node)
+      return false;
+
+    bool attached;
+    {
+      Locked_region_write locked;
+      if (insert_region(node, locked) < 0)
+        {
+          free_region_node(node);
+          return false;
+        }
+
+      attached = locked.handler().attached(range.start(), range.end());
+    }
+
+    if (!attached)
+      {
+        rollback_region(node);
+        return false;
+      }
+
+    activate_region(node);
+    return true;
+  }
+
+  /**
    * Lock the first mapped region overlapping `query`.
    *
    * Traversal holds the current entry's structural lock and acquires the next
