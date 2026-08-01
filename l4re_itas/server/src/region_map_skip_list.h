@@ -95,6 +95,12 @@ class Skip_list_region_map
   l4_addr_t _start;
   l4_addr_t _end;
 
+  static bool range_fits(l4_addr_t addr, l4_addr_t end,
+                         unsigned long size) noexcept
+  {
+    return size > 0 && addr <= end && size - 1 <= end - addr;
+  }
+
   static unsigned char height_for(l4_addr_t addr) noexcept
   {
     unsigned long bits = addr >> L4_PAGESHIFT;
@@ -557,6 +563,49 @@ public:
 
   l4_addr_t min_addr() const noexcept { return _start; }
   l4_addr_t max_addr() const noexcept { return _end; }
+
+  /**
+   * Attach a region at an exact address.
+   *
+   * Insertion performs the authoritative overlap check while holding the
+   * structural locks for the candidate position.
+   */
+  void *attach(void *addr, unsigned long size, Hdlr const &handler,
+               L4Re::Rm::Flags attach_flags = L4Re::Rm::Flags(0),
+               unsigned char align = L4_PAGESHIFT,
+               char const *name = nullptr, unsigned name_len = 0,
+               L4Re::Rm::Offset backing_offset = 0) noexcept
+  {
+    // Remove this rejection once address search and area lookup are supported.
+    if (attach_flags
+        & (L4Re::Rm::F::Search_addr | L4Re::Rm::F::In_area))
+      return L4_INVALID_PTR;
+
+    (void)align;
+
+    l4_addr_t beg;
+    l4_addr_t map_end;
+    l4_ret_t err = handler.map_info(&beg, &map_end);
+    if (err > 0)
+      {
+        if (reinterpret_cast<l4_addr_t>(addr) != beg)
+          return L4_INVALID_PTR;
+      }
+    else if (err == 0)
+      beg = reinterpret_cast<l4_addr_t>(addr);
+    else
+      return L4_INVALID_PTR;
+
+    if (beg < min_addr() || !range_fits(beg, max_addr(), size))
+      return L4_INVALID_PTR;
+
+    L4Re::Util::Region range(beg, beg + size - 1, name, name_len,
+                             backing_offset);
+    if (!add_region(range, handler))
+      return L4_INVALID_PTR;
+
+    return reinterpret_cast<void *>(beg);
+  }
 
   /**
    * Resolve a page fault while keeping the region content read-locked.
