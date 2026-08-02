@@ -134,6 +134,19 @@ class Skip_list_region_map
       Read_access &operator=(Read_access const &) = delete;
       Read_access &operator=(Read_access &&) = delete;
 
+      bool find(L4Re::Util::Region const &query,
+                L4Re::Util::Region &range,
+                L4Re::Rm::Region_flags &flags) const
+      {
+        auto node = _tree.find_node(query);
+        if (!node)
+          return false;
+
+        range = node->first;
+        flags = node->second.flags();
+        return true;
+      }
+
       bool lower_bound(l4_addr_t addr, L4Re::Rm::Area &area) const
       {
         auto node = _tree.lower_bound_node(L4Re::Util::Region(addr));
@@ -789,4 +802,45 @@ public:
     return L4_EOK;
   }
 
+  /**
+   * Find a mapped region or area without exposing index nodes or handlers.
+   *
+   * Mapped regions take precedence over areas. The area read lock remains
+   * held while checking the region index so that area membership stays stable
+   * across that choice. Output arguments remain unchanged if neither index
+   * contains a match.
+   */
+  l4_ret_t
+  find_info(Key_type const &query, Key_type &region,
+            L4Re::Rm::Flags &flags, L4Re::Rm::Offset &offset,
+            l4_cap_idx_t &client_cap_idx) const noexcept
+  {
+    auto area_access = _areas.read();
+
+    Locked_region_read locked;
+    l4_ret_t err = lock_region(query, locked);
+    if (err >= 0)
+      {
+        Hdlr const &handler = locked.handler();
+        region = locked.range();
+        flags = handler.flags();
+        offset = handler.offset();
+        client_cap_idx = handler.client_cap_idx();
+        return L4_EOK;
+      }
+
+    if (err != -L4_ENOENT)
+      return err;
+
+    Key_type area;
+    L4Re::Rm::Region_flags area_flags;
+    if (!area_access.find(query, area, area_flags))
+      return -L4_ENOENT;
+
+    region = area;
+    flags = area_flags | L4Re::Rm::F::In_area;
+    offset = 0;
+    client_cap_idx = L4_INVALID_CAP;
+    return L4_EOK;
+  }
 };
