@@ -133,6 +133,18 @@ class Skip_list_region_map
       Read_access(Read_access &&) = delete;
       Read_access &operator=(Read_access const &) = delete;
       Read_access &operator=(Read_access &&) = delete;
+
+      bool lower_bound(l4_addr_t addr, L4Re::Rm::Area &area) const
+      {
+        auto node = _tree.lower_bound_node(L4Re::Util::Region(addr));
+        if (!node)
+          return false;
+
+        area.start = node->first.start();
+        area.end = node->first.end();
+        area.flags = node->second.flags();
+        return true;
+      }
     };
 
     class Write_access
@@ -655,6 +667,32 @@ public:
   {
     auto areas = _areas.write();
     return areas.remove(addr) == 0;
+  }
+
+  l4_ret_t get_areas(l4_addr_t addr, L4Re::Rm::Area *areas,
+                     unsigned max) const noexcept
+  {
+    if (!areas && max)
+      return -L4_EINVAL;
+
+    auto area_index = _areas.read();
+    unsigned num = 0;
+    // Consider using the AVL iterators if repeated lower-bound lookups become
+    // significant for larger result sets.
+    while (num < max)
+      {
+        L4Re::Rm::Area &area = areas[num];
+        if (!area_index.lower_bound(addr, area))
+          break;
+
+        ++num;
+        if (area.end >= max_addr())
+          break;
+
+        addr = area.end + 1;
+      }
+
+    return num;
   }
 
   /**
