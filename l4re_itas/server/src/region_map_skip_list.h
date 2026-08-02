@@ -151,6 +151,13 @@ class Skip_list_region_map
       Write_access(Write_access &&) = delete;
       Write_access &operator=(Write_access const &) = delete;
       Write_access &operator=(Write_access &&) = delete;
+
+      int insert(L4Re::Util::Region const &range,
+                 L4Re::Rm::Region_flags flags)
+      { return _tree.insert(range, Area_info(flags)).second; }
+
+      int remove(l4_addr_t addr)
+      { return _tree.remove(L4Re::Util::Region(addr)); }
     };
 
     Read_access read() const
@@ -636,6 +643,19 @@ public:
 
   l4_addr_t min_addr() const noexcept { return _start; }
   l4_addr_t max_addr() const noexcept { return _end; }
+
+  bool add_area(Key_type const &area,
+                L4Re::Rm::Region_flags flags)
+  {
+    auto areas = _areas.write();
+    return areas.insert(area, flags) == 0;
+  }
+
+  bool detach_area(l4_addr_t addr) noexcept
+  {
+    auto areas = _areas.write();
+    return areas.remove(addr) == 0;
+  }
 
   /**
    * Attach a region at an exact address.
