@@ -440,6 +440,27 @@ class Skip_list_region_map
       }
   }
 
+  /**
+   * Test whether any structurally present region overlaps `range`.
+   *
+   * Unlike reader lookup, this check deliberately does not skip Adding or
+   * Deleting nodes: every linked node still reserves its range. The level-zero
+   * predecessor identifies the first node that is not strictly below `range`,
+   * which is the only node that needs to be checked for the first overlap.
+   */
+  bool region_overlaps(L4Re::Util::Region const &range) noexcept
+  {
+    Locked_predecessors position;
+    lock_predecessors(range, 1, position);
+
+    Region_node *next = position.predecessors[0]->next[0];
+    if (!next)
+      return false;
+
+    Mutex_guard next_guard(next->links.lock);
+    return !(range < next->range);
+  }
+
   /** Publish `node` at a validated, structurally locked position. */
   void
   publish_region(Region_node *node, Locked_predecessors const &position,
@@ -674,6 +695,39 @@ public:
   {
     auto areas = _areas.write();
     return areas.insert(area, flags) == 0;
+  }
+
+  /**
+   * Attach an area at an exact address.
+   *
+   * The area write lock makes its AVL insertion authoritative and excludes
+   * region attachment between a reserved-area overlap check and insertion.
+   */
+  l4_addr_t attach_area(l4_addr_t addr, unsigned long size,
+                        L4Re::Rm::Flags flags = L4Re::Rm::Flags(0),
+                        unsigned char align = L4_PAGESHIFT) noexcept
+  {
+    // Remove this rejection once address search is supported.
+    if (flags & L4Re::Rm::F::Search_addr)
+      return L4_INVALID_ADDR;
+
+    (void)align;
+
+    if (addr < min_addr() || !range_fits(addr, max_addr(), size))
+      return L4_INVALID_ADDR;
+
+    Key_type range(addr, addr + size - 1);
+    auto area_access = _areas.write();
+
+    // Reserved areas must not cover existing regions. Non-reserved areas may
+    // be placed over existing regions.
+    if ((flags & L4Re::Rm::F::Reserved) && region_overlaps(range))
+      return L4_INVALID_ADDR;
+
+    if (area_access.insert(range, flags.region_flags()) != 0)
+      return L4_INVALID_ADDR;
+
+    return addr;
   }
 
   bool detach_area(l4_addr_t addr) noexcept
