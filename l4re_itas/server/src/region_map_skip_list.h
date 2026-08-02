@@ -711,8 +711,11 @@ public:
   /**
    * Attach a region at an exact address.
    *
-   * Insertion performs the authoritative overlap check while holding the
-   * structural locks for the candidate position.
+   * An ordinary attachment must not overlap an area. An F::In_area attachment
+   * must be fully contained in a non-reserved area. The area index remains
+   * read-locked from this validation through the complete region insertion
+   * transaction. Insertion performs the authoritative region-overlap check
+   * while holding the structural locks for the candidate position.
    */
   void *attach(void *addr, unsigned long size, Hdlr const &handler,
                L4Re::Rm::Flags attach_flags = L4Re::Rm::Flags(0),
@@ -720,9 +723,8 @@ public:
                char const *name = nullptr, unsigned name_len = 0,
                L4Re::Rm::Offset backing_offset = 0) noexcept
   {
-    // Remove this rejection once address search and area lookup are supported.
-    if (attach_flags
-        & (L4Re::Rm::F::Search_addr | L4Re::Rm::F::In_area))
+    // Remove this rejection once address search is supported.
+    if (attach_flags & L4Re::Rm::F::Search_addr)
       return L4_INVALID_PTR;
 
     (void)align;
@@ -745,6 +747,21 @@ public:
 
     L4Re::Util::Region range(beg, beg + size - 1, name, name_len,
                              backing_offset);
+
+    auto area_access = _areas.read();
+    Key_type area;
+    L4Re::Rm::Region_flags area_flags;
+    bool area_found = area_access.find(range, area, area_flags);
+
+    if (attach_flags & L4Re::Rm::F::In_area)
+      {
+        if (!area_found || !area.contains(range)
+            || (area_flags & L4Re::Rm::F::Reserved))
+          return L4_INVALID_PTR;
+      }
+    else if (area_found)
+      return L4_INVALID_PTR;
+
     if (!add_region(range, handler))
       return L4_INVALID_PTR;
 
