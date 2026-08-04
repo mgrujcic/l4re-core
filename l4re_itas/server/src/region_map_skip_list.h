@@ -228,6 +228,26 @@ class Skip_list_region_map
     return height;
   }
 
+  /**
+   * Retarget a caller-owned, unlinked node for another insertion attempt.
+   *
+   * A failed cursor claim or structural insertion leaves the node private and
+   * its forward links empty, so the search path may retarget the same allocation
+   * to another candidate. A node must never be retargeted after it has been
+   * published.
+   */
+  static void
+  retarget_region_node(Region_node *node,
+                       L4Re::Util::Region const &range) noexcept
+  {
+    l4_assert(node && node->state == Region_state::Adding);
+    for (unsigned level = 0; level < Max_height; ++level)
+      l4_assert(!node->links.next[level]);
+
+    node->range = range;
+    node->height = height_for(range.start());
+  }
+
   Region_node *
   make_region_node(L4Re::Util::Region const &range,
                    Hdlr const &handler) noexcept
