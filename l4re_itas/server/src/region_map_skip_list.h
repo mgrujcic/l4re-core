@@ -461,6 +461,97 @@ class Skip_list_region_map
     return !(range < next->range);
   }
 
+  /**
+   * Find the first aligned region gap in the inclusive interval [start, end].
+   *
+   * An upper-level traversal approaches the initial candidate. The search
+   * completes the initial seek and proceeds at level zero, coupling the current
+   * entry's lock to its successor before inspecting either the successor's
+   * range or link. At the point where a gap is accepted, its predecessor and
+   * any successor are locked. This avoids restarting a top-down traversal for
+   * every blocking region.
+   *
+   * Every structurally linked node occupies its range, irrespective of whether
+   * it is Adding, Live, or Deleting. The returned address is only a snapshot:
+   * the locks are released before returning, so a subsequent insertion must
+   * validate the candidate again and may have to retry.
+   */
+  l4_addr_t
+  find_region_gap(l4_addr_t start, l4_addr_t end, unsigned long size,
+                  unsigned char align) const noexcept
+  {
+    if (align >= sizeof(l4_addr_t) * 8)
+      return L4_INVALID_ADDR;
+
+    l4_addr_t addr = l4_round_size(start, align);
+    if (addr < start || !range_fits(addr, end, size))
+      return L4_INVALID_ADDR;
+
+    L4Re::Util::Region candidate(addr, addr + size - 1);
+    Forward_links const *current = &_region_head.links;
+    current->lock.lock();
+
+    // Use the upper skip-list levels to approach the initial candidate. The
+    // current entry remains locked while moving down the tower; level zero is
+    // left to the scan below so its first successor is locked only once.
+    for (unsigned level = Max_height - 1; level > 0; --level)
+      for (;;)
+        {
+          Region_node const *next = current->next[level];
+          if (!next)
+            break;
+
+          next->links.lock.lock();
+          if (next->range < candidate)
+            {
+              current->lock.unlock();
+              current = &next->links;
+              continue;
+            }
+
+          next->links.lock.unlock();
+          break;
+        }
+
+    // Complete the initial seek and scan successors at level zero. Alignment
+    // may jump over complete nodes, so those nodes are coupled past without
+    // changing the candidate.
+    for (;;)
+      {
+        Region_node const *next = current->next[0];
+        if (!next)
+          {
+            current->lock.unlock();
+            return addr;
+          }
+
+        next->links.lock.lock();
+
+        if (candidate < next->range)
+          {
+            next->links.lock.unlock();
+            current->lock.unlock();
+            return addr;
+          }
+
+        current->lock.unlock();
+        current = &next->links;
+
+        if (next->range < candidate)
+          continue;
+
+        l4_addr_t unaligned = next->range.end() + 1;
+        addr = l4_round_size(unaligned, align);
+        if (addr < unaligned || !range_fits(addr, end, size))
+          {
+            current->lock.unlock();
+            return L4_INVALID_ADDR;
+          }
+
+        candidate = L4Re::Util::Region(addr, addr + size - 1);
+      }
+  }
+
   /** Publish `node` at a validated, structurally locked position. */
   void
   publish_region(Region_node *node, Locked_predecessors const &position,
