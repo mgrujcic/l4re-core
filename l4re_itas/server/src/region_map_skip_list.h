@@ -116,16 +116,129 @@ class Skip_list_region_map
     mutable Rw_lock _lock;
     Area_tree _tree;
 
+    static bool
+    lookup_lower_bound(Area_tree const &tree, l4_addr_t addr,
+                       L4Re::Rm::Area &area)
+    {
+      auto node = tree.lower_bound_node(L4Re::Util::Region(addr));
+      if (!node)
+        return false;
+
+      area.start = node->first.start();
+      area.end = node->first.end();
+      area.flags = node->second.flags();
+      return true;
+    }
+
   public:
+    class Read_access;
+    class Write_access;
+
+    /**
+     * Value-based forward position in the area index.
+     *
+     * A read or write access object owns the cursor and therefore bounds its
+     * lifetime by the corresponding area lock. The cursor caches only a copied
+     * area, never an AVL node or iterator. Moving past the cached area performs
+     * another lower-bound lookup. Its internals may retain an AVL iterator in
+     * the future if repeated lookups become significant.
+     *
+     * Use seek() to establish or reset the position. Thereafter advance_to()
+     * may only move monotonically forward. A successful mutation through the
+     * owning write access marks an established position stale. Reusing it
+     * performs a lower-bound lookup lazily at the requested position.
+     */
+    class Cursor
+    {
+      friend class Read_access;
+      friend class Write_access;
+
+      enum class State : unsigned char
+      {
+        Unpositioned,
+        Positioned,
+        Exhausted,
+        Stale,
+      };
+
+      Area_tree const &_tree;
+      mutable L4Re::Rm::Area _area = {};
+      mutable State _state = State::Unpositioned;
+      l4_addr_t _position = 0;
+
+      bool has_next() const noexcept
+      { return _state == State::Positioned; }
+
+      void mark_stale() noexcept
+      {
+        if (_state != State::Unpositioned)
+          _state = State::Stale;
+      }
+
+      bool refresh() const
+      {
+        l4_assert(_state == State::Stale);
+        _state = lookup_lower_bound(_tree, _position, _area)
+                 ? State::Positioned : State::Exhausted;
+        return has_next();
+      }
+
+      explicit Cursor(Area_tree const &tree) noexcept
+      : _tree(tree)
+      {}
+
+    public:
+      Cursor(Cursor const &) = delete;
+      Cursor(Cursor &&) = delete;
+      Cursor &operator=(Cursor const &) = delete;
+      Cursor &operator=(Cursor &&) = delete;
+
+      bool seek(l4_addr_t addr)
+      {
+        _position = addr;
+        _state = lookup_lower_bound(_tree, addr, _area)
+                 ? State::Positioned : State::Exhausted;
+        return has_next();
+      }
+
+      bool advance_to(l4_addr_t addr)
+      {
+        l4_assert(_state != State::Unpositioned);
+        l4_assert(addr >= _position);
+        _position = addr;
+
+        if (_state == State::Stale
+            || (_state == State::Positioned && addr > _area.end))
+          return seek(addr);
+
+        return has_next();
+      }
+
+      /** Copy the area at the current position without advancing the cursor. */
+      bool next(L4Re::Rm::Area &area) const noexcept
+      {
+        if (_state == State::Stale)
+          refresh();
+
+        if (!has_next())
+          return false;
+
+        area = _area;
+        return true;
+      }
+    };
+
     class Read_access
     {
       friend class Area_index;
 
       Rw_lock_read_scope _guard;
       Area_tree const &_tree;
+      // Declared after the guard so it is destroyed before the lock is released.
+      Cursor _cursor;
 
       Read_access(Rw_lock &lock, Area_tree const &tree)
-      : _guard(lock), _tree(tree)
+      : _guard(lock), _tree(tree), _cursor(tree)
       {}
 
     public:
@@ -133,6 +246,9 @@ class Skip_list_region_map
       Read_access(Read_access &&) = delete;
       Read_access &operator=(Read_access const &) = delete;
       Read_access &operator=(Read_access &&) = delete;
+
+      Cursor &cursor() noexcept
+      { return _cursor; }
 
       bool find(L4Re::Util::Region const &query,
                 L4Re::Util::Region &range,
@@ -148,16 +264,7 @@ class Skip_list_region_map
       }
 
       bool lower_bound(l4_addr_t addr, L4Re::Rm::Area &area) const
-      {
-        auto node = _tree.lower_bound_node(L4Re::Util::Region(addr));
-        if (!node)
-          return false;
-
-        area.start = node->first.start();
-        area.end = node->first.end();
-        area.flags = node->second.flags();
-        return true;
-      }
+      { return lookup_lower_bound(_tree, addr, area); }
     };
 
     class Write_access
@@ -166,9 +273,11 @@ class Skip_list_region_map
 
       Rw_lock_write_scope _guard;
       Area_tree &_tree;
+      // Declared after the guard so it is destroyed before the lock is released.
+      Cursor _cursor;
 
       Write_access(Rw_lock &lock, Area_tree &tree)
-      : _guard(lock), _tree(tree)
+      : _guard(lock), _tree(tree), _cursor(tree)
       {}
 
     public:
@@ -177,12 +286,25 @@ class Skip_list_region_map
       Write_access &operator=(Write_access const &) = delete;
       Write_access &operator=(Write_access &&) = delete;
 
+      Cursor &cursor() noexcept
+      { return _cursor; }
+
       int insert(L4Re::Util::Region const &range,
                  L4Re::Rm::Region_flags flags)
-      { return _tree.insert(range, Area_info(flags)).second; }
+      {
+        int result = _tree.insert(range, Area_info(flags)).second;
+        if (result == 0)
+          _cursor.mark_stale();
+        return result;
+      }
 
       int remove(l4_addr_t addr)
-      { return _tree.remove(L4Re::Util::Region(addr)); }
+      {
+        int result = _tree.remove(L4Re::Util::Region(addr));
+        if (result == 0)
+          _cursor.mark_stale();
+        return result;
+      }
     };
 
     Read_access read() const
