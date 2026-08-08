@@ -604,6 +604,120 @@ class Skip_list_region_map
   }
 
   /**
+   * Lock-coupled position for a monotonic level-zero region scan.
+   *
+   * Construction uses the upper skip-list levels to approach the initial
+   * candidate. At a stable position the cursor owns exactly one structural
+   * lock: the first successor not below the candidate, or the final predecessor
+   * if there is no successor. The successor lock stabilizes the gap before it
+   * because region publication also locks its successor. At the tail, the
+   * predecessor lock instead stabilizes the null forward link.
+   *
+   * advance_to() only moves forward and never repeats the upper-level seek.
+   * Advancing briefly couples the old and new anchors, then releases the old
+   * one. Region ranges are copied out so no node reference escapes the cursor.
+   */
+  class Region_scan_cursor
+  {
+    /// Locked node that stabilizes the current position.
+    Forward_links const *_anchor;
+    Region_node const *_next = nullptr;
+    l4_addr_t _position;
+
+    void position_at(L4Re::Util::Region const &candidate) noexcept
+    {
+      l4_assert(!_next);
+
+      for (;;)
+        {
+          Region_node const *next = _anchor->next[0];
+          if (!next)
+            return;
+
+          next->links.lock.lock();
+          if (!(next->range < candidate))
+            {
+              // Publication before next requires this lock, so it alone
+              // stabilizes both the node and the gap preceding it.
+              _anchor->lock.unlock();
+              _anchor = &next->links;
+              _next = next;
+              return;
+            }
+
+          // Keep the successor locked while making it the new anchor.
+          _anchor->lock.unlock();
+          _anchor = &next->links;
+        }
+    }
+
+  public:
+    Region_scan_cursor(Skip_list_region_map const &map,
+                       L4Re::Util::Region const &candidate) noexcept
+    : _anchor(&map._region_head.links), _position(candidate.start())
+    {
+      _anchor->lock.lock();
+
+      // Leave level zero to position_at(), which replaces the upper-level
+      // predecessor lock with the first suitable successor lock when present.
+      for (unsigned level = Max_height - 1; level > 0; --level)
+        for (;;)
+          {
+            Region_node const *next = _anchor->next[level];
+            if (!next)
+              break;
+
+            next->links.lock.lock();
+            if (next->range < candidate)
+              {
+                _anchor->lock.unlock();
+                _anchor = &next->links;
+                continue;
+              }
+
+            next->links.lock.unlock();
+            break;
+          }
+
+      position_at(candidate);
+    }
+
+    ~Region_scan_cursor() noexcept
+    { _anchor->lock.unlock(); }
+
+    Region_scan_cursor(Region_scan_cursor const &) = delete;
+    Region_scan_cursor(Region_scan_cursor &&) = delete;
+    Region_scan_cursor &operator=(Region_scan_cursor const &) = delete;
+    Region_scan_cursor &operator=(Region_scan_cursor &&) = delete;
+
+    /** Copy the next region without advancing the cursor. */
+    bool next(L4Re::Util::Region &range) const noexcept
+    {
+      if (!_next)
+        return false;
+
+      l4_assert(_anchor == &_next->links);
+      range = _next->range;
+      return true;
+    }
+
+    void advance_to(L4Re::Util::Region const &candidate) noexcept
+    {
+      l4_assert(candidate.start() >= _position);
+      _position = candidate.start();
+
+      if (!_next || !(_next->range < candidate))
+        return;
+
+      // The successor is already the locked anchor. It becomes the predecessor
+      // for the resumed level-zero traversal.
+      l4_assert(_anchor == &_next->links);
+      _next = nullptr;
+      position_at(candidate);
+    }
+  };
+
+  /**
    * Find the first aligned region gap in the inclusive interval [start, end].
    *
    * An upper-level traversal approaches the initial candidate. The search
@@ -630,67 +744,24 @@ class Skip_list_region_map
       return L4_INVALID_ADDR;
 
     L4Re::Util::Region candidate(addr, addr + size - 1);
-    Forward_links const *current = &_region_head.links;
-    current->lock.lock();
+    Region_scan_cursor regions(*this, candidate);
 
-    // Use the upper skip-list levels to approach the initial candidate. The
-    // current entry remains locked while moving down the tower; level zero is
-    // left to the scan below so its first successor is locked only once.
-    for (unsigned level = Max_height - 1; level > 0; --level)
-      for (;;)
-        {
-          Region_node const *next = current->next[level];
-          if (!next)
-            break;
-
-          next->links.lock.lock();
-          if (next->range < candidate)
-            {
-              current->lock.unlock();
-              current = &next->links;
-              continue;
-            }
-
-          next->links.lock.unlock();
-          break;
-        }
-
-    // Complete the initial seek and scan successors at level zero. Alignment
-    // may jump over complete nodes, so those nodes are coupled past without
-    // changing the candidate.
+    // Scan successors at level zero. Alignment may jump over complete nodes,
+    // so advance_to() couples past them without repeating the upper-level
+    // traversal.
     for (;;)
       {
-        Region_node const *next = current->next[0];
-        if (!next)
-          {
-            current->lock.unlock();
-            return addr;
-          }
+        L4Re::Util::Region next;
+        if (!regions.next(next) || candidate < next)
+          return addr;
 
-        next->links.lock.lock();
-
-        if (candidate < next->range)
-          {
-            next->links.lock.unlock();
-            current->lock.unlock();
-            return addr;
-          }
-
-        current->lock.unlock();
-        current = &next->links;
-
-        if (next->range < candidate)
-          continue;
-
-        l4_addr_t unaligned = next->range.end() + 1;
+        l4_addr_t unaligned = next.end() + 1;
         addr = l4_round_size(unaligned, align);
         if (addr < unaligned || !range_fits(addr, end, size))
-          {
-            current->lock.unlock();
-            return L4_INVALID_ADDR;
-          }
+          return L4_INVALID_ADDR;
 
         candidate = L4Re::Util::Region(addr, addr + size - 1);
+        regions.advance_to(candidate);
       }
   }
 
