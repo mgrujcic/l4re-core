@@ -718,6 +718,80 @@ class Skip_list_region_map
   };
 
   /**
+   * Advance synchronized region and area cursors to a combined gap.
+   *
+   * `candidate` must be aligned, fit in the inclusive interval ending at
+   * `end`, and match both input cursor positions. The operation only moves the
+   * candidate and cursors forward. Every area and every structurally linked
+   * region is treated as occupied. If both indices overlap the candidate, the
+   * scan advances behind the farther obstacle end.
+   *
+   * On success, `candidate` is free in both indices while `regions` still owns
+   * its structural position. The caller therefore controls when those locks
+   * are released. On failure, the cursor objects remain valid and owned by the
+   * caller, but no fitting candidate exists at or after the current position.
+   */
+  bool
+  advance_to_combined_gap(Region_scan_cursor &regions,
+                          typename Area_index::Cursor &areas,
+                          L4Re::Util::Region &candidate,
+                          l4_addr_t end, unsigned long size,
+                          unsigned char align) const noexcept
+  {
+    l4_assert(align < sizeof(l4_addr_t) * 8);
+    l4_assert(candidate.size() == size);
+    l4_assert(range_fits(candidate.start(), end, size));
+
+    for (;;)
+      {
+        bool blocked = false;
+        l4_addr_t blocking_end = 0;
+
+        L4Re::Util::Region region;
+        if (regions.next(region))
+          {
+            // The cursor has already coupled past every earlier region.
+            l4_assert(!(region < candidate));
+            if (!(candidate < region))
+              {
+                blocked = true;
+                blocking_end = region.end();
+              }
+          }
+
+        L4Re::Rm::Area area;
+        if (areas.next(area))
+          {
+            // The area cursor denotes the first area containing or following
+            // the candidate start.
+            l4_assert(area.end >= candidate.start());
+            if (candidate.end() >= area.start)
+              {
+                if (!blocked || area.end > blocking_end)
+                  blocking_end = area.end;
+                blocked = true;
+              }
+          }
+
+        if (!blocked)
+          return true;
+
+        // No address after this obstacle can begin inside the search interval.
+        if (blocking_end >= end)
+          return false;
+
+        l4_addr_t unaligned = blocking_end + 1;
+        l4_addr_t addr = l4_round_size(unaligned, align);
+        if (addr < unaligned || !range_fits(addr, end, size))
+          return false;
+
+        candidate = L4Re::Util::Region(addr, addr + size - 1);
+        regions.advance_to(candidate);
+        areas.advance_to(candidate.start());
+      }
+  }
+
+  /**
    * Find the first aligned region gap in the inclusive interval [start, end].
    *
    * An upper-level traversal approaches the initial candidate. The search
