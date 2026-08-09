@@ -1092,6 +1092,19 @@ class Skip_list_region_map
     node->state = Region_state::Live;
   }
 
+  /** Complete an attach transaction after its content lock was released. */
+  bool finish_region_attach(Region_node *node, bool attached) noexcept
+  {
+    if (attached)
+      {
+        activate_region(node);
+        return true;
+      }
+
+    rollback_region(node);
+    return false;
+  }
+
   /**
    * Add a region as one creator-owned attach transaction.
    *
@@ -1123,14 +1136,92 @@ class Skip_list_region_map
       attached = locked.handler().attached(range.start(), range.end());
     }
 
-    if (!attached)
-      {
-        rollback_region(node);
-        return false;
-      }
+    return finish_region_attach(node, attached);
+  }
 
-    activate_region(node);
-    return true;
+  /**
+   * Search for and add a region within the inclusive interval [lower, end].
+   *
+   * The caller owns the area read access across this complete operation.
+   * Searches inside an area ignore the area index because the caller has
+   * already selected a stable, non-reserved containing area. Ordinary searches
+   * treat every area as occupied.
+   *
+   * A full-map ordinary search uses the shared search hint. Explicit higher
+   * address hints and bounded area searches retain first-fit behavior without
+   * modifying it.
+   *
+   * Construct the private node once and retarget it after every successful
+   * search. The search-hint claim is only advisory: structural insertion
+   * validates the candidate against fixed-address attachments and may restart
+   * the loop. Once insertion publishes the node, the handler is attached
+   * exactly once.
+   */
+  l4_addr_t
+  search_and_add_region(typename Area_index::Read_access &areas,
+                        l4_addr_t lower, l4_addr_t end, bool in_area,
+                        unsigned long size,
+                        unsigned char align, Hdlr const &handler,
+                        char const *name, unsigned name_len,
+                        L4Re::Rm::Offset backing_offset) noexcept
+  {
+    if (lower < min_addr() || end > max_addr()
+        || align >= sizeof(l4_addr_t) * 8
+        || !range_fits(lower, end, size))
+      return L4_INVALID_ADDR;
+
+    // Construct all node resources before observing the cursor or searching.
+    // The provisional range reserves nothing while the node remains private;
+    // every candidate retargets it before a hint claim or publication.
+    L4Re::Util::Region provisional(lower, lower + size - 1,
+                                   name, name_len, backing_offset);
+    Region_node *node = make_region_node(provisional, handler);
+    if (!node)
+      return L4_INVALID_ADDR;
+
+    bool claim_hint = !in_area
+                      && lower == min_addr() && end == max_addr();
+
+    for (;;)
+      {
+        l4_addr_t addr = in_area
+                         ? find_region_gap(lower, end, size, align)
+                         : find_gap(areas, lower, end, size, align, claim_hint);
+
+        if (addr == L4_INVALID_ADDR)
+          {
+            free_region_node(node);
+            return L4_INVALID_ADDR;
+          }
+
+        L4Re::Util::Region candidate(addr, addr + size - 1,
+                                     name, name_len, backing_offset);
+        retarget_region_node(node, candidate);
+
+        l4_ret_t insert_err;
+        bool attached = false;
+        {
+          Locked_region_write locked;
+          insert_err = insert_region(node, locked);
+          if (insert_err >= 0)
+            attached = locked.handler().attached(candidate.start(),
+                                                  candidate.end());
+        }
+
+        if (insert_err == -L4_EEXIST)
+          continue;
+
+        if (insert_err < 0)
+          {
+            free_region_node(node);
+            return L4_INVALID_ADDR;
+          }
+
+        if (!finish_region_attach(node, attached))
+          return L4_INVALID_ADDR;
+
+        return addr;
+      }
   }
 
   /**
