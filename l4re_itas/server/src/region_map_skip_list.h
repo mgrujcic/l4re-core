@@ -319,8 +319,23 @@ class Skip_list_region_map
   Area_index _areas;
   List_head _region_head;
   Region_allocator _region_alloc;
+  // Soft next-fit hint for ordinary searches that start at min_addr().
+  // Explicit address hints and searches inside areas do not modify it.
+  l4_addr_t _search_hint;
   l4_addr_t _start;
   l4_addr_t _end;
+
+  l4_addr_t search_hint() const noexcept
+  { return __atomic_load_n(&_search_hint, __ATOMIC_RELAXED); }
+
+  bool
+  try_claim_search_hint(l4_addr_t &expected,
+                        l4_addr_t desired) noexcept
+  {
+    return __atomic_compare_exchange_n(&_search_hint, &expected, desired,
+                                       false, __ATOMIC_RELAXED,
+                                       __ATOMIC_RELAXED);
+  }
 
   static bool range_fits(l4_addr_t addr, l4_addr_t end,
                          unsigned long size) noexcept
@@ -353,10 +368,10 @@ class Skip_list_region_map
   /**
    * Retarget a caller-owned, unlinked node for another insertion attempt.
    *
-   * A failed cursor claim or structural insertion leaves the node private and
-   * its forward links empty, so the search path may retarget the same allocation
-   * to another candidate. A node must never be retargeted after it has been
-   * published.
+   * A failed search-hint claim or structural insertion leaves the node private
+   * and its forward links empty, so the search path may retarget the same
+   * allocation to another candidate. A node must never be retargeted after it
+   * has been published.
    */
   static void
   retarget_region_node(Region_node *node,
@@ -792,6 +807,134 @@ class Skip_list_region_map
   }
 
   /**
+   * Find an aligned gap free of both regions and areas.
+   *
+   * The area read access keeps the area index stable for the operation. Each
+   * pass seeks once with the skip-list upper levels and then advances the
+   * locked region cursor and area cursor monotonically. A candidate is accepted
+   * only when the merged traversal finds it free in both indices.
+   *
+   * Without hint claiming, this is a bounded first-fit search beginning at
+   * `lower`. With hint claiming, it is a circular search beginning at the
+   * shared search hint. A free candidate is claimed with a CAS while the
+   * region cursor still holds its structural position. This is only a soft
+   * placement claim; insertion remains the authoritative range reservation.
+   *
+   * A failed CAS replaces `expected` with the newly observed hint. Forward
+   * movement realigns the candidate and advances both traversal positions in
+   * place. The cursors cannot move backward, so backward movement, wraparound,
+   * or an out-of-range hint releases the region cursor before the area cursor
+   * is sought again and a new region cursor is constructed. An exhausted pass
+   * that started above `lower`, or skipped candidates after a hint race, is
+   * repeated from `lower` before the search reports that no gap exists.
+   */
+  l4_addr_t
+  find_gap(typename Area_index::Read_access &areas,
+           l4_addr_t lower, l4_addr_t end, unsigned long size,
+           unsigned char align, bool claim_hint) noexcept
+  {
+    if (align >= sizeof(l4_addr_t) * 8 || lower > end)
+      return L4_INVALID_ADDR;
+
+    // A wrapped or otherwise out-of-range shared hint starts at the
+    // beginning of the managed interval. Keep expected as the CAS operand.
+    l4_addr_t expected = claim_hint ? search_hint() : lower;
+    l4_addr_t pass_start = expected >= lower && expected <= end
+                           ? expected : lower;
+    typename Area_index::Cursor &area_cursor = areas.cursor();
+
+    for (;;)
+      {
+        l4_addr_t addr = l4_round_size(pass_start, align);
+        if (addr < pass_start || !range_fits(addr, end, size))
+          {
+            if (claim_hint && pass_start != lower)
+              {
+                pass_start = lower;
+                continue;
+              }
+
+            return L4_INVALID_ADDR;
+          }
+
+        L4Re::Util::Region candidate(addr, addr + size - 1);
+
+        // Each outer iteration starts another monotonic pass. Reposition the
+        // stable area cursor before constructing its region counterpart.
+        area_cursor.seek(candidate.start());
+
+        bool hint_raced = false;
+        bool traversal_reset = false;
+
+        {
+          // Keep the region cursor scoped so its structural lock is released
+          // before either cursor is repositioned backward.
+          Region_scan_cursor region_cursor(*this, candidate);
+
+          for (;;)
+            {
+              // A successful merged scan leaves the current structural
+              // position locked while the candidate is inspected and claimed.
+              if (!advance_to_combined_gap(region_cursor, area_cursor,
+                                           candidate, end, size, align))
+                break;
+
+              if (!claim_hint)
+                return candidate.start();
+
+              l4_addr_t claim_from = expected;
+              if (try_claim_search_hint(expected, candidate.end() + 1))
+                return candidate.start();
+
+              // compare_exchange updated expected with the winning hint.
+              hint_raced = true;
+
+              if (expected > claim_from
+                  && expected >= lower && expected <= end)
+                {
+                  // The winning hint moved forward within this interval.
+                  // Preserve and advance both traversal positions rather than
+                  // restarting their searches.
+                  l4_addr_t fresh_start = expected > candidate.start()
+                                          ? expected : candidate.start();
+                  addr = l4_round_size(fresh_start, align);
+                  if (addr < fresh_start || !range_fits(addr, end, size))
+                    break;
+
+                  candidate = L4Re::Util::Region(addr, addr + size - 1);
+                  region_cursor.advance_to(candidate);
+                  area_cursor.advance_to(candidate.start());
+                }
+              else
+                {
+                  // The winning hint moved backward, wrapped, or left this
+                  // interval. The traversal cursors cannot follow it backward,
+                  // so leave their lock scope before repositioning them.
+                  pass_start = expected >= lower && expected <= end
+                               ? expected : lower;
+                  traversal_reset = true;
+                  break;
+                }
+            }
+        }
+
+        if (traversal_reset)
+          continue;
+
+        // A hint-directed pass has not searched below its starting point. A
+        // race can also skip candidates while following a winning hint.
+        // Search from lower before treating either exhaustion as definitive.
+        if (pass_start != lower || hint_raced)
+          {
+            pass_start = lower;
+            continue;
+          }
+
+        return L4_INVALID_ADDR;
+      }
+  }
+
+  /**
    * Find the first aligned region gap in the inclusive interval [start, end].
    *
    * An upper-level traversal approaches the initial candidate. The search
@@ -1052,6 +1195,7 @@ class Skip_list_region_map
 protected:
   void set_limits(l4_addr_t start, l4_addr_t end) noexcept
   {
+    __atomic_store_n(&_search_hint, start, __ATOMIC_RELAXED);
     _start = start;
     _end = end;
   }
@@ -1062,7 +1206,7 @@ public:
   using Page_fault_failure = L4Re::Util::Page_fault_failure;
 
   Skip_list_region_map(l4_addr_t start, l4_addr_t end) noexcept
-  : _start(start), _end(end)
+  : _search_hint(start), _start(start), _end(end)
   {}
 
   l4_addr_t min_addr() const noexcept { return _start; }
