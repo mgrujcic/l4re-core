@@ -1376,13 +1376,15 @@ public:
   }
 
   /**
-   * Attach a region at an exact address.
+   * Attach a region at an exact or automatically selected address.
    *
    * An ordinary attachment must not overlap an area. An F::In_area attachment
    * must be fully contained in a non-reserved area. The area index remains
-   * read-locked from this validation through the complete region insertion
-   * transaction. Insertion performs the authoritative region-overlap check
-   * while holding the structural locks for the candidate position.
+   * read-locked from validation or search through the complete region
+   * insertion transaction. Insertion performs the authoritative
+   * region-overlap check while holding the structural locks for the candidate
+   * position. Default full-map searches use the circular shared search hint;
+   * explicit higher hints and searches inside areas use bounded first-fit.
    */
   void *attach(void *addr, unsigned long size, Hdlr const &handler,
                L4Re::Rm::Flags attach_flags = L4Re::Rm::Flags(0),
@@ -1390,44 +1392,75 @@ public:
                char const *name = nullptr, unsigned name_len = 0,
                L4Re::Rm::Offset backing_offset = 0) noexcept
   {
-    // Remove this rejection once address search is supported.
-    if (attach_flags & L4Re::Rm::F::Search_addr)
-      return L4_INVALID_PTR;
-
-    (void)align;
+    bool search
+      = static_cast<bool>(attach_flags & L4Re::Rm::F::Search_addr);
+    bool const in_area
+      = static_cast<bool>(attach_flags & L4Re::Rm::F::In_area);
+    l4_addr_t const requested = reinterpret_cast<l4_addr_t>(addr);
 
     l4_addr_t beg;
     l4_addr_t map_end;
     l4_ret_t err = handler.map_info(&beg, &map_end);
     if (err > 0)
       {
-        if (reinterpret_cast<l4_addr_t>(addr) != beg)
+        if ((!search && requested != beg) || (search && requested > beg))
           return L4_INVALID_PTR;
+
+        // The handler has selected the only possible address. Search_addr
+        // makes the supplied address a lower bound, but cannot relocate this
+        // mapping away from beg.
+        search = false;
       }
     else if (err == 0)
-      beg = reinterpret_cast<l4_addr_t>(addr);
+      beg = requested;
     else
       return L4_INVALID_PTR;
 
-    if (beg < min_addr() || !range_fits(beg, max_addr(), size))
+    auto areas = _areas.read();
+    l4_addr_t end = max_addr();
+
+    if (in_area)
+      {
+        Key_type area;
+        L4Re::Rm::Region_flags area_flags;
+
+        // Select the area with a point lookup. An overlap lookup using the
+        // requested range could accept a hint below the area and allow the
+        // searched region to begin outside it.
+        if (!areas.find(Key_type(requested), area, area_flags)
+            || (area_flags & L4Re::Rm::F::Reserved)
+            || beg < area.start())
+          return L4_INVALID_PTR;
+
+        // The supplied address is also the lower search bound. Restricting
+        // end to the selected area's end prevents either a searched or exact
+        // attachment from extending beyond it.
+        end = area.end();
+      }
+    else if (search && beg <= min_addr())
+      beg = min_addr();
+
+    if (search)
+      {
+        beg = search_and_add_region(areas, beg, end, in_area, size, align,
+                                    handler, name, name_len, backing_offset);
+        return beg == L4_INVALID_ADDR
+               ? L4_INVALID_PTR : reinterpret_cast<void *>(beg);
+      }
+
+    if (beg < min_addr() || !range_fits(beg, end, size))
       return L4_INVALID_PTR;
 
     L4Re::Util::Region range(beg, beg + size - 1, name, name_len,
                              backing_offset);
 
-    auto area_access = _areas.read();
-    Key_type area;
-    L4Re::Rm::Region_flags area_flags;
-    bool area_found = area_access.find(range, area, area_flags);
-
-    if (attach_flags & L4Re::Rm::F::In_area)
+    if (!in_area)
       {
-        if (!area_found || !area.contains(range)
-            || (area_flags & L4Re::Rm::F::Reserved))
+        Key_type area;
+        L4Re::Rm::Region_flags area_flags;
+        if (areas.find(range, area, area_flags))
           return L4_INVALID_PTR;
       }
-    else if (area_found)
-      return L4_INVALID_PTR;
 
     if (!add_region(range, handler))
       return L4_INVALID_PTR;
