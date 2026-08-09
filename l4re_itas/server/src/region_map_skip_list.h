@@ -809,10 +809,11 @@ class Skip_list_region_map
   /**
    * Find an aligned gap free of both regions and areas.
    *
-   * The area read access keeps the area index stable for the operation. Each
-   * pass seeks once with the skip-list upper levels and then advances the
-   * locked region cursor and area cursor monotonically. A candidate is accepted
-   * only when the merged traversal finds it free in both indices.
+   * The caller must retain the read or write access that owns `area_cursor` so
+   * the area index remains stable for the operation. Each pass seeks once with
+   * the skip-list upper levels and then advances the locked region cursor and
+   * area cursor monotonically. A candidate is accepted only when the merged
+   * traversal finds it free in both indices.
    *
    * Without hint claiming, this is a bounded first-fit search beginning at
    * `lower`. With hint claiming, it is a circular search beginning at the
@@ -829,7 +830,7 @@ class Skip_list_region_map
    * repeated from `lower` before the search reports that no gap exists.
    */
   l4_addr_t
-  find_gap(typename Area_index::Read_access &areas,
+  find_gap(typename Area_index::Cursor &area_cursor,
            l4_addr_t lower, l4_addr_t end, unsigned long size,
            unsigned char align, bool claim_hint) noexcept
   {
@@ -841,7 +842,6 @@ class Skip_list_region_map
     l4_addr_t expected = claim_hint ? search_hint() : lower;
     l4_addr_t pass_start = expected >= lower && expected <= end
                            ? expected : lower;
-    typename Area_index::Cursor &area_cursor = areas.cursor();
 
     for (;;)
       {
@@ -1186,7 +1186,8 @@ class Skip_list_region_map
       {
         l4_addr_t addr = in_area
                          ? find_region_gap(lower, end, size, align)
-                         : find_gap(areas, lower, end, size, align, claim_hint);
+                         : find_gap(areas.cursor(), lower, end, size, align,
+                                    claim_hint);
 
         if (addr == L4_INVALID_ADDR)
           {
@@ -1311,34 +1312,73 @@ public:
   }
 
   /**
-   * Attach an area at an exact address.
+   * Attach an area at an exact or automatically selected address.
    *
-   * The area write lock makes its AVL insertion authoritative and excludes
-   * region attachment between a reserved-area overlap check and insertion.
+   * A searched attachment treats both regions and areas as occupied,
+   * irrespective of whether the new area is reserved. A fixed non-reserved
+   * area may still intentionally cover existing regions.
+   *
+   * The area write lock keeps both indices stable from search or validation
+   * through authoritative AVL insertion. It also excludes every attachment
+   * that could update the shared search hint.
    */
   l4_addr_t attach_area(l4_addr_t addr, unsigned long size,
                         L4Re::Rm::Flags flags = L4Re::Rm::Flags(0),
                         unsigned char align = L4_PAGESHIFT) noexcept
   {
-    // Remove this rejection once address search is supported.
-    if (flags & L4Re::Rm::F::Search_addr)
+    bool const search = static_cast<bool>(flags & L4Re::Rm::F::Search_addr);
+    bool const use_hint = search && addr <= min_addr();
+
+    if (!search
+        && (addr < min_addr() || !range_fits(addr, max_addr(), size)))
       return L4_INVALID_ADDR;
 
-    (void)align;
-
-    if (addr < min_addr() || !range_fits(addr, max_addr(), size))
-      return L4_INVALID_ADDR;
-
-    Key_type range(addr, addr + size - 1);
     auto area_access = _areas.write();
 
+    if (search)
+      {
+        l4_addr_t pass_start = addr;
+
+        if (use_hint)
+          {
+            // Region searches hold area read access while claiming the hint,
+            // and other area searches require write access. This write access
+            // therefore excludes every competing hint update. We can use the
+            // hint without a CAS and defer updating it until insertion has
+            // made the chosen area authoritative.
+            pass_start = search_hint();
+            if (pass_start < min_addr() || pass_start > max_addr())
+              pass_start = min_addr();
+          }
+
+        auto &area_cursor = area_access.cursor();
+        addr = find_gap(area_cursor, pass_start, max_addr(), size, align,
+                        false);
+
+        // The wraparound pass deliberately searches the complete managed
+        // interval: a valid gap may start below the hint and extend beyond it.
+        if (addr == L4_INVALID_ADDR && use_hint && pass_start != min_addr())
+          addr = find_gap(area_cursor, min_addr(), max_addr(), size, align,
+                          false);
+
+        if (addr == L4_INVALID_ADDR)
+          return L4_INVALID_ADDR;
+      }
+
+    Key_type range(addr, addr + size - 1);
+
     // Reserved areas must not cover existing regions. Non-reserved areas may
-    // be placed over existing regions.
-    if ((flags & L4Re::Rm::F::Reserved) && region_overlaps(range))
+    // be placed over existing regions. Searched areas were already checked
+    // against both indices by the combined traversal.
+    if (!search && (flags & L4Re::Rm::F::Reserved)
+        && region_overlaps(range))
       return L4_INVALID_ADDR;
 
     if (area_access.insert(range, flags.region_flags()) != 0)
       return L4_INVALID_ADDR;
+
+    if (use_hint)
+      __atomic_store_n(&_search_hint, range.end() + 1, __ATOMIC_RELAXED);
 
     return addr;
   }
