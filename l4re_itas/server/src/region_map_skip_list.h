@@ -534,6 +534,31 @@ class Skip_list_region_map
     {
       _locked[_num_locked++] = links;
     }
+
+    /**
+     * Release every retained lock except `keep`.
+     *
+     * `keep` may also be a separately owned traversal lock. The return value
+     * tells the caller whether this set already owns it.
+     */
+    bool release_all_except(Forward_links *keep) noexcept
+    {
+      bool kept = false;
+
+      while (_num_locked)
+        {
+          Forward_links *links = _locked[--_num_locked];
+          if (links == keep)
+            kept = true;
+          else
+            links->lock.unlock();
+        }
+
+      if (kept)
+        _locked[_num_locked++] = keep;
+
+      return kept;
+    }
   };
 
   /**
@@ -598,6 +623,125 @@ class Skip_list_region_map
               }
           }
       }
+  }
+
+  /**
+   * Lock predecessor positions for the first region overlapping `query`.
+   *
+   * Upper levels may first reveal a later overlapping node because earlier
+   * nodes have shorter towers. When a lower level reveals an earlier node,
+   * single-node mode drops predecessor locks that belonged only to the later
+   * candidate. The current traversal anchor is retained: it may also be a
+   * predecessor at an upper level, and its lock is still needed to descend
+   * safely on the same node.
+   *
+   * With `all_overlaps`, every level keeps the predecessor of its first
+   * overlapping node. Those positions are needed to replace a complete range
+   * containing nodes of different heights. Otherwise, every populated
+   * predecessor position belongs to the returned node.
+   *
+   * The returned node is kept structurally reachable by the locked level-zero
+   * predecessor. The caller must acquire the node's structural lock before
+   * inspecting its state or other protected fields.
+   */
+  Region_node *
+  lock_first_overlap(L4Re::Util::Region const &query, bool all_overlaps,
+                     Locked_predecessors &position) noexcept
+  {
+    Forward_links *current = &_region_head.links;
+    current->lock.lock();
+    bool current_retained = false;
+
+    Region_node *candidate = nullptr;
+    unsigned char candidate_height = 0;
+
+    for (unsigned level = Max_height; level-- > 0;)
+      {
+        for (;;)
+          {
+            Region_node *next = current->next[level];
+            // There is no node to inspect at this level. Keep current locked
+            // as the traversal anchor and continue from it one level lower.
+            if (!next)
+              break;
+
+            next->links.lock.lock();
+
+            // The successor lies completely before the query. Couple
+            // forward, releasing current unless an upper level retained it
+            // as a predecessor that the operation will modify.
+            if (next->range < query)
+              {
+                if (!current_retained)
+                  current->lock.unlock();
+
+                current = &next->links;
+                current_retained = false;
+                continue;
+              }
+
+            // The successor starts beyond the query. It cannot overlap at
+            // this level, but a lower node hidden by this link might do so
+            // below. Release next while keeping current locked for descent.
+            if (query < next->range)
+              {
+                next->links.lock.unlock();
+                break;
+              }
+
+            // current -> next is the first link at this level overlapping with
+            // the query.
+
+            // The first overlapping node at a lower level can only be the
+            // candidate found above it or precede it. Therefore, pointer
+            // inequality is sufficient to identify a better candidate.
+            if (next != candidate)
+              {
+                if (candidate && !all_overlaps)
+                  {
+                    // Keep current locked even when it also served as a
+                    // predecessor for the superseded candidate.
+                    current_retained
+                      = position.locks.release_all_except(current);
+                  }
+
+                candidate = next;
+                candidate_height = next->height;
+              }
+
+            // next is now the earliest candidate seen: at a lower level it
+            // can only be the previous candidate or one that just replaced
+            // it above. Retain the link entering it at this level.
+            position.predecessors[level] = current;
+            if (!current_retained)
+              {
+                position.locks.add_locked(current);
+                current_retained = true;
+              }
+
+            next->links.lock.unlock();
+            break;
+          }
+      }
+
+    if (!current_retained)
+      current->lock.unlock();
+
+    if (!candidate)
+      return nullptr;
+
+    if (!all_overlaps)
+      {
+        // Since the final candidate first appeared at the top of its tower,
+        // every lower predecessor was overwritten while descending. Clear
+        // only the stale upper positions left by superseded candidates.
+        for (unsigned level = candidate_height; level < Max_height; ++level)
+          position.predecessors[level] = nullptr;
+      }
+
+    l4_assert(position.predecessors[0]);
+    l4_assert(position.predecessors[0]->next[0] == candidate);
+    return candidate;
   }
 
   /**
