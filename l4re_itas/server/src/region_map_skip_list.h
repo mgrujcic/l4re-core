@@ -24,11 +24,12 @@
  * both indices acquire the area lock before any region structural or content
  * lock.
  *
- * Structural locks are always acquired before a region's content lock. Once
- * the content lock is held, structural locks may be released while accessing
- * the range and handler. Traversal may inspect a range while holding the
- * node's structural lock, so changing a range requires both structural and
- * content-write protection.
+ * Structural locks are always acquired before a region's content lock. They
+ * protect the links, range, and lifecycle state that define the index. A
+ * reader acquires the content lock and copies the range before releasing its
+ * structural locks. The content lock then keeps the handler stable while the
+ * copied range remains paired with it. Changing an indexed range therefore
+ * requires the relevant structural locks, but not content-write protection.
  *
  * A node's lifecycle state is protected by its structural lock. Adding and
  * deleting nodes remain structurally linked and reserve their ranges, but are
@@ -92,11 +93,12 @@ class Skip_list_region_map
     Forward_links links;
 
     /**
-     * Protects range and handler access independently of structural traversal.
+     * Protects handler access independently of structural traversal.
      *
-     * Acquire this lock while `links.lock` is held. Future unlinking must
-     * prevent new handoffs and acquire this lock for writing before reclaiming
-     * the node.
+     * Acquire this lock while `links.lock` is held. Readers copy the
+     * structurally protected range before releasing that lock. Future
+     * unlinking must prevent new handoffs and acquire this lock for writing
+     * before changing the handler or reclaiming the node.
      */
     mutable Rw_lock content_lock;
     Hdlr handler;
@@ -460,11 +462,15 @@ class Skip_list_region_map
     friend class Skip_list_region_map;
 
     Content_read_guard _content_guard;
+    L4Re::Util::Region _range;
     Region_node const *_node = nullptr;
 
     void lock(Region_node const *node) noexcept
     {
       _content_guard.lock(node->content_lock);
+      // The caller still holds the node's structural lock, so this snapshot
+      // belongs to the handler protected by _content_guard.
+      _range = node->range;
       _node = node;
     }
 
@@ -472,7 +478,7 @@ class Skip_list_region_map
     Locked_region_read() noexcept = default;
 
     L4Re::Util::Region const &range() const noexcept
-    { return _node->range; }
+    { return _range; }
 
     Hdlr const &handler() const noexcept
     { return _node->handler; }
@@ -494,9 +500,6 @@ class Skip_list_region_map
 
   public:
     Locked_region_write() noexcept = default;
-
-    L4Re::Util::Region const &range() const noexcept
-    { return _node->range; }
 
     Hdlr &handler() noexcept
     { return _node->handler; }
@@ -1232,8 +1235,9 @@ class Skip_list_region_map
    * entry's structural lock before inspecting it. If traversal advances, the
    * next entry remains locked while the previous entry is released.
    *
-   * On a match, the content lock is acquired before structural protection is
-   * released. `locked` then provides access to the content-locked node.
+   * On a match, the content lock is acquired and the range is copied before
+   * structural protection is released. `locked` then provides the stable
+   * range snapshot together with access to the content-locked handler.
    * Transitional nodes are invisible to readers. At level zero, traversal
    * couples past them to find a later live region that also overlaps `query`.
    */
@@ -1509,10 +1513,10 @@ public:
   }
 
   /**
-   * Resolve a page fault while keeping the region content read-locked.
+   * Resolve a page fault using a range snapshot and content-locked handler.
    *
-   * The lock keeps the range and handler stable through the mapping
-   * operation.
+   * The range was copied while its structural lock was held. The content lock
+   * keeps the corresponding handler stable through the mapping operation.
    */
   l4_ret_t
   page_fault(l4_umword_t addr, typename Hdlr::Map_result &map_result,
