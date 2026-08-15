@@ -563,6 +563,12 @@ class Skip_list_region_map
 
   /**
    * Structurally locked predecessors of a region position.
+   *
+   * TODO: Exact-node users release and immediately reacquire the level-zero
+   * successor's structural lock. Consider optionally retaining that lock in
+   * this position to remove the uncontended atomic unlock/lock pair. Keep
+   * long-running monotonic scans on Region_scan_cursor so they do not retain
+   * the predecessor tower while advancing.
    */
   struct Locked_predecessors
   {
@@ -1432,6 +1438,158 @@ class Skip_list_region_map
     return -L4_ENOENT;
   }
 
+  /**
+   * Perform the skip-list detach transaction.
+   *
+   * This first implementation handles only removal of a complete region.
+   * Partial detach cases leave the node unchanged and return -L4_ENOSYS.
+   *
+   * The transition to Deleting is the logical removal point. It prevents new
+   * content-lock handoffs while the still-linked node continues to reserve its
+   * range. The content-write lock then drains readers and remains held through
+   * the potentially long-running handler callbacks. It is released before
+   * structural locks are reacquired to preserve the structural-before-content
+   * lock order.
+   *
+   * On success, return the detach result flags and copy the detached range and
+   * handler. Outputs remain unchanged on failure.
+   */
+  int
+  detach(void *addr, unsigned long size, unsigned flags,
+         L4Re::Util::Region *reg, Hdlr *hdlr) noexcept
+  {
+    l4_addr_t start = reinterpret_cast<l4_addr_t>(addr);
+    L4Re::Util::Region query(start, start + size - 1);
+    L4Re::Util::Region mapped;
+    L4Re::Util::Region detached;
+    Hdlr handler;
+    Region_node *node;
+    unsigned char height;
+
+    for (;;)
+      {
+        Locked_predecessors position;
+        node = lock_first_overlap(query, false, position);
+        if (!node)
+          return -L4_ENOENT;
+
+        Mutex_guard node_guard(node->links.lock);
+
+        if (node->state != Region_state::Live)
+          {
+            // Adding and Deleting nodes still reserve their ranges. Drop the
+            // traversal position and retry after their owner makes progress.
+            continue;
+          }
+
+        mapped = node->range;
+        if (flags & L4Re::Rm::Detach_overlap || query.contains(mapped))
+          {
+            detached = mapped;
+            height = node->height;
+            for (unsigned level = 0; level < height; ++level)
+              l4_assert(position.predecessors[level]->next[level] == node);
+
+            // Readers skip the node after this transition. Keeping it linked
+            // reserves the range until callbacks and final unlinking are done.
+            node->state = Region_state::Deleting;
+            break;
+          }
+        else
+          {
+            // Moving an endpoint or splitting a node will be added as
+            // separate detach cases.
+            return -L4_ENOSYS;
+          }
+      }
+
+    bool unmapped;
+    {
+      Locked_region_write locked;
+      locked.lock(node);
+      handler = locked.handler();
+
+      if (handler.flags()
+          & (L4Re::Rm::F::Anonymous | L4Re::Rm::F::Private))
+        {
+          // Handler storage is addressed relative to the original mapped
+          // range, unlike the absolute virtual interval passed to detached().
+          l4_addr_t free_offset = detached.start() - mapped.start();
+          handler.free(free_offset, detached.size());
+        }
+
+      unmapped = handler.detached(detached.start(), detached.end());
+    }
+
+    bool detach_again = false;
+
+    // Deleting excludes new content users and the write lock above drained
+    // all previous users. Reacquire only structural protection to unlink and
+    // reclaim the node without reversing the global lock order.
+    {
+      Locked_predecessors position;
+      lock_predecessors(mapped, height, position);
+
+      Mutex_guard node_guard(node->links.lock);
+      l4_assert(node->state == Region_state::Deleting);
+
+      for (unsigned level = 0; level < height; ++level)
+        {
+          l4_assert(position.predecessors[level]->next[level] == node);
+          position.predecessors[level]->next[level]
+            = node->links.next[level];
+        }
+
+      // The removed node was the first overlap. After rewiring level zero,
+      // any further live overlap must be at or after its new successor. Lock
+      // each successor before inspecting its protected range and state, and
+      // couple past transitional nodes so they neither hide a later live node
+      // nor cause a spurious Detach_again result.
+      Region_node *next = position.predecessors[0]->next[0];
+      if (next)
+        next->links.lock.lock();
+
+      while (next)
+        {
+          if (query < next->range)
+            {
+              next->links.lock.unlock();
+              break;
+            }
+
+          if (next->state == Region_state::Live)
+            {
+              detach_again = true;
+              next->links.lock.unlock();
+              break;
+            }
+
+          Region_node *successor = next->links.next[0];
+          if (successor)
+            successor->links.lock.lock();
+
+          next->links.lock.unlock();
+          next = successor;
+        }
+    }
+
+    free_region_node(node);
+
+    int ret = L4Re::Rm::Detached_ds;
+    if (unmapped)
+      ret |= L4Re::Rm::Unmapped_range;
+
+    if (hdlr)
+      *hdlr = handler;
+    if (reg)
+      *reg = detached;
+
+    if (detach_again)
+      ret |= L4Re::Rm::Detach_again;
+
+    return ret;
+  }
+
 protected:
   void set_limits(l4_addr_t start, l4_addr_t end) noexcept
   {
@@ -1654,6 +1812,33 @@ public:
       return L4_INVALID_PTR;
 
     return reinterpret_cast<void *>(beg);
+  }
+
+  /**
+   * Detach a region without exposing the stored region handler.
+   *
+   * The output arguments describe the detached range and its original client
+   * capability index. They are cleared if the operation fails.
+   */
+  int detach(l4_addr_t addr, unsigned long size, unsigned flags,
+             l4_addr_t &start, l4_addr_t &rsize,
+             l4_cap_idx_t &client_cap_idx) noexcept
+  {
+    Key_type region;
+    Hdlr handler;
+    int err = detach(reinterpret_cast<void *>(addr), size, flags, &region,
+                     &handler);
+    if (err < 0 || region.invalid())
+      {
+        start = rsize = 0;
+        client_cap_idx = L4_INVALID_CAP;
+        return err < 0 ? err : -L4_ENOENT;
+      }
+
+    start = region.start();
+    rsize = region.size();
+    client_cap_idx = handler.client_cap_idx();
+    return err;
   }
 
   /**
