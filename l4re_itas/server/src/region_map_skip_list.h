@@ -33,7 +33,18 @@
  *
  * A node's lifecycle state is protected by its structural lock. Adding and
  * deleting nodes remain structurally linked and reserve their ranges, but are
- * invisible to read operations.
+ * invisible to read operations. A replacing node also keeps its original
+ * range linked and reserved while its handler and range are being updated.
+ * Readers that encounter it retry until the retained mapping is published as
+ * live again, rather than incorrectly treating that mapping as absent.
+ *
+ * TODO: If replacing-node retries become significant, consider a lightweight
+ * or reusable transaction-owned node that reserves only the detached interval
+ * while the retained node is republished before the slow unmap. An ordinary
+ * stack Region_node is unsuitable because constructing its locks allocates
+ * semaphore objects. Any temporary node must also be unlinked and drained
+ * before the transaction returns. Add retry counters before revisiting this
+ * extra structural work.
  *
  * Structural locks retained for an update are acquired from the list head
  * towards increasing region addresses. Lock coupling never releases an
@@ -66,6 +77,7 @@ class Skip_list_region_map
   {
     Adding,
     Live,
+    Replacing,
     Deleting,
   };
 
@@ -95,10 +107,13 @@ class Skip_list_region_map
     /**
      * Protects handler access independently of structural traversal.
      *
-     * Acquire this lock while `links.lock` is held. Readers copy the
-     * structurally protected range before releasing that lock. Future
-     * unlinking must prevent new handoffs and acquire this lock for writing
-     * before changing the handler or reclaiming the node.
+     * Readers acquire this lock while `links.lock` is held and copy the
+     * structurally protected range before releasing that lock. A transaction
+     * that has made a still-linked node transitional owns its lifecycle and
+     * may acquire this lock afterward without structural protection. The
+     * write acquisition then waits out every reader that completed a handoff
+     * while the node was live, while the transitional state prevents new
+     * handoffs.
      */
     mutable Rw_lock content_lock;
     Hdlr handler;
@@ -1388,54 +1403,74 @@ class Skip_list_region_map
    * On a match, the content lock is acquired and the range is copied before
    * structural protection is released. `locked` then provides the stable
    * range snapshot together with access to the content-locked handler.
-   * Transitional nodes are invisible to readers. At level zero, traversal
-   * couples past them to find a later live region that also overlaps `query`.
+   * Adding and deleting nodes are invisible to readers. At level zero,
+   * traversal couples past them to find a later live region that also
+   * overlaps `query`. A replacing node may retain part of its original range,
+   * so traversal instead drops its locks and retries after the replacement is
+   * published.
    */
   l4_ret_t
   lock_region(L4Re::Util::Region const &query,
               Locked_region_read &locked) const noexcept
   {
-    Forward_links const *current = &_region_head.links;
-    current->lock.lock();
+    for (;;)
+      {
+        Forward_links const *current = &_region_head.links;
+        current->lock.lock();
+        bool retry = false;
 
-    for (unsigned level = Max_height; level-- > 0;)
-      for (;;)
-        {
-          Region_node const *next = current->next[level];
-          if (!next)
-            break;
-
-          next->links.lock.lock();
-
-          if (next->range < query)
+        for (unsigned level = Max_height; !retry && level-- > 0;)
+          for (;;)
             {
-              current->lock.unlock();
-              current = &next->links;
-              continue;
-            }
+              Region_node const *next = current->next[level];
+              if (!next)
+                break;
 
-          if (level == 0 && !(query < next->range))
-            {
-              if (next->state == Region_state::Live)
+              next->links.lock.lock();
+
+              if (next->range < query)
                 {
-                  locked.lock(next);
-
                   current->lock.unlock();
-                  next->links.lock.unlock();
-                  return L4_EOK;
+                  current = &next->links;
+                  continue;
                 }
 
-              current->lock.unlock();
-              current = &next->links;
-              continue;
+              if (level == 0 && !(query < next->range))
+                {
+                  if (next->state == Region_state::Live)
+                    {
+                      locked.lock(next);
+
+                      current->lock.unlock();
+                      next->links.lock.unlock();
+                      return L4_EOK;
+                    }
+
+                  if (next->state == Region_state::Replacing)
+                    {
+                      // The final range is not known yet. Do not skip the node
+                      // and risk missing the part that will remain mapped.
+                      current->lock.unlock();
+                      next->links.lock.unlock();
+                      retry = true;
+                      break;
+                    }
+
+                  current->lock.unlock();
+                  current = &next->links;
+                  continue;
+                }
+
+              next->links.lock.unlock();
+              break;
             }
 
-          next->links.lock.unlock();
-          break;
-        }
+        if (retry)
+          continue;
 
-    current->lock.unlock();
-    return -L4_ENOENT;
+        current->lock.unlock();
+        return -L4_ENOENT;
+      }
   }
 
   /**
