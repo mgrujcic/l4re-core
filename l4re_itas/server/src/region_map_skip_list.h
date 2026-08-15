@@ -1476,8 +1476,9 @@ class Skip_list_region_map
   /**
    * Perform the skip-list detach transaction.
    *
-   * This first implementation handles only removal of a complete region.
-   * Partial detach cases leave the node unchanged and return -L4_ENOSYS.
+   * A region can be removed completely or shortened at either endpoint. A
+   * detach from the middle, which requires a second node for the suffix, is
+   * left unchanged and returns -L4_ENOSYS.
    *
    * The transition to Deleting is the logical removal point. It prevents new
    * content-lock handoffs while the still-linked node continues to reserve its
@@ -1485,6 +1486,12 @@ class Skip_list_region_map
    * the potentially long-running handler callbacks. It is released before
    * structural locks are reacquired to preserve the structural-before-content
    * lock order.
+   *
+   * An endpoint trim instead uses Replacing. The original range remains linked
+   * and reserved while existing content users drain and the handler is
+   * updated. Readers retry rather than skip this state. After callbacks finish,
+   * the shortened range and its matching handler are published together by
+   * returning the same node to Live.
    *
    * On success, return the detach result flags and copy the detached range and
    * handler. Outputs remain unchanged on failure.
@@ -1497,9 +1504,12 @@ class Skip_list_region_map
     L4Re::Util::Region query(start, start + size - 1);
     L4Re::Util::Region mapped;
     L4Re::Util::Region detached;
+    L4Re::Util::Region remaining;
     Hdlr handler;
     Region_node *node;
     unsigned char height;
+    bool remove_node = false;
+    bool advance_handler = false;
 
     for (;;)
       {
@@ -1512,8 +1522,8 @@ class Skip_list_region_map
 
         if (node->state != Region_state::Live)
           {
-            // Adding and Deleting nodes still reserve their ranges. Drop the
-            // traversal position and retry after their owner makes progress.
+            // Every transitional node still reserves its range. Drop the
+            // traversal position and retry after its owner makes progress.
             continue;
           }
 
@@ -1521,23 +1531,46 @@ class Skip_list_region_map
         if (flags & L4Re::Rm::Detach_overlap || query.contains(mapped))
           {
             detached = mapped;
-            height = node->height;
-            for (unsigned level = 0; level < height; ++level)
-              l4_assert(position.predecessors[level]->next[level] == node);
-
-            // Readers skip the node after this transition. Keeping it linked
-            // reserves the range until callbacks and final unlinking are done.
-            node->state = Region_state::Deleting;
-            break;
+            remove_node = true;
+          }
+        else if (query.start() <= mapped.start())
+          {
+            // Remove the beginning and retain a suffix of the same mapping.
+            detached = L4Re::Util::Region(mapped.start(), query.end());
+            remaining = L4Re::Util::Region(
+              detached.end() + 1, mapped.end(), mapped.name(),
+              mapped.name_len(), mapped.backing_offset() + detached.size());
+            advance_handler = true;
+          }
+        else if (query.end() >= mapped.end())
+          {
+            // Remove the end and retain a prefix of the same mapping.
+            detached = L4Re::Util::Region(query.start(), mapped.end());
+            remaining = L4Re::Util::Region(
+              mapped.start(), detached.start() - 1, mapped.name(),
+              mapped.name_len(), mapped.backing_offset());
           }
         else
           {
-            // Moving an endpoint or splitting a node will be added as
-            // separate detach cases.
+            // Cutting a range out of the middle requires a suffix node.
             return -L4_ENOSYS;
           }
+
+        height = node->height;
+        for (unsigned level = 0; level < height; ++level)
+          l4_assert(position.predecessors[level]->next[level] == node);
+
+        // Both states keep the original range linked and reserved. Deleting
+        // is invisible to readers, whereas Replacing makes them retry until
+        // the retained mapping has been published.
+        node->state = remove_node ? Region_state::Deleting
+                                  : Region_state::Replacing;
+        break;
       }
 
+    // This transaction owns the still-linked transitional node, so it cannot
+    // be reclaimed. Its state prevents new content readers; taking the content
+    // write lock here only waits for readers admitted while the node was live.
     bool unmapped;
     {
       Locked_region_write locked;
@@ -1554,33 +1587,62 @@ class Skip_list_region_map
         }
 
       unmapped = handler.detached(detached.start(), detached.end());
+
+      if (advance_handler)
+        // The retained suffix begins later in both virtual and backing space.
+        locked.handler() = handler + detached.size();
     }
 
     bool detach_again = false;
 
-    // Deleting excludes new content users and the write lock above drained
-    // all previous users. Reacquire only structural protection to unlink and
-    // reclaim the node without reversing the global lock order.
+    // A later overlapping Replacing node requires a fresh lookup after the
+    // structural locks are released. lock_region() itself retries Replacing
+    // nodes, so the result reflects their final range. This is a safety path:
+    // it requires concurrent detaches whose requests overlap or at least
+    // affect the same mapped region, which is not expected in normal use.
+    bool rescan_detach_again = false;
+
+    // The transitional state excludes new content users and the write lock
+    // above drained all previous users. Complete removal needs the incoming
+    // predecessor locks to unlink the node. A replacement remains linked and
+    // owned by this operation, so its own structural lock is sufficient to
+    // publish the shortened range.
     {
       Locked_predecessors position;
-      lock_predecessors(mapped, height, position);
+      if (remove_node)
+        lock_predecessors(mapped, height, position);
 
       Mutex_guard node_guard(node->links.lock);
-      l4_assert(node->state == Region_state::Deleting);
 
-      for (unsigned level = 0; level < height; ++level)
+      Region_node *next;
+      if (remove_node)
         {
-          l4_assert(position.predecessors[level]->next[level] == node);
-          position.predecessors[level]->next[level]
-            = node->links.next[level];
+          l4_assert(node->state == Region_state::Deleting);
+
+          for (unsigned level = 0; level < height; ++level)
+            l4_assert(position.predecessors[level]->next[level] == node);
+
+          for (unsigned level = 0; level < height; ++level)
+            position.predecessors[level]->next[level]
+              = node->links.next[level];
+
+          next = position.predecessors[0]->next[0];
+        }
+      else
+        {
+          l4_assert(node->state == Region_state::Replacing);
+
+          // Shortening either endpoint preserves the node's ordering between
+          // the same neighbors. Its height remains valid and the tower does
+          // not need to be rebuilt.
+          node->range = remaining;
+          node->state = Region_state::Live;
+          next = node->links.next[0];
         }
 
-      // The removed node was the first overlap. After rewiring level zero,
-      // any further live overlap must be at or after its new successor. Lock
-      // each successor before inspecting its protected range and state, and
-      // couple past transitional nodes so they neither hide a later live node
-      // nor cause a spurious Detach_again result.
-      Region_node *next = position.predecessors[0]->next[0];
+      // The updated node was the first overlap and no longer intersects the
+      // query. Any further live overlap must be at or after its successor.
+      // Lock each successor before inspecting its protected range and state.
       if (next)
         next->links.lock.lock();
 
@@ -1599,6 +1661,16 @@ class Skip_list_region_map
               break;
             }
 
+          if (next->state == Region_state::Replacing)
+            {
+              // Waiting here would block this replacement's incoming
+              // predecessor and prevent it from publishing its final range.
+              // Release our position first and retry the lookup below.
+              rescan_detach_again = true;
+              next->links.lock.unlock();
+              break;
+            }
+
           Region_node *successor = next->links.next[0];
           if (successor)
             successor->links.lock.lock();
@@ -1608,14 +1680,26 @@ class Skip_list_region_map
         }
     }
 
-    free_region_node(node);
+    if (remove_node)
+      free_region_node(node);
 
-    int ret = L4Re::Rm::Detached_ds;
+    if (rescan_detach_again)
+      {
+        Locked_region_read next;
+        detach_again = lock_region(query, next) >= 0;
+      }
+
+    int ret = remove_node ? L4Re::Rm::Detached_ds : L4Re::Rm::Kept_ds;
     if (unmapped)
       ret |= L4Re::Rm::Unmapped_range;
 
     if (hdlr)
-      *hdlr = handler;
+      {
+        if (remove_node)
+          *hdlr = handler;
+        else
+          *hdlr = Hdlr();
+      }
     if (reg)
       *reg = detached;
 
