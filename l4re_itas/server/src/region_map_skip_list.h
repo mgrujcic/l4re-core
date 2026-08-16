@@ -1167,6 +1167,59 @@ class Skip_list_region_map
   }
 
   /**
+   * Atomically publish the two retained parts of a split region.
+   *
+   * The caller holds `node`'s structural lock. The original replacing node
+   * still covers the complete old mapping, while `suffix` is a fully
+   * initialized private node. If the suffix is taller than the original node,
+   * `position` additionally holds its predecessors at the higher levels.
+   *
+   * At levels shared by both towers, the original node becomes the suffix's
+   * predecessor. Only the suffix's additional levels use `position`. Every
+   * modified set of forward links is therefore locked throughout publication.
+   */
+  void
+  publish_region_split(Region_node *node,
+                       L4Re::Util::Region const &prefix,
+                       Region_node *suffix,
+                       Locked_predecessors const &position) noexcept
+  {
+    l4_assert(node && suffix);
+    l4_assert(node->state == Region_state::Replacing);
+    l4_assert(suffix->state == Region_state::Adding);
+    l4_assert(prefix < suffix->range);
+
+    Mutex_guard suffix_guard(suffix->links.lock);
+
+    for (unsigned level = 0; level < suffix->height; ++level)
+      {
+        Forward_links *predecessor;
+        if (level < node->height)
+          predecessor = &node->links;
+        else
+          {
+            predecessor = position.predecessors[level];
+            l4_assert(predecessor);
+          }
+
+        suffix->links.next[level] = predecessor->next[level];
+      }
+
+    node->range = prefix;
+    suffix->state = Region_state::Live;
+
+    for (unsigned level = 0; level < suffix->height; ++level)
+      {
+        Forward_links *predecessor = level < node->height
+                                     ? &node->links
+                                     : position.predecessors[level];
+        predecessor->next[level] = suffix;
+      }
+
+    node->state = Region_state::Live;
+  }
+
+  /**
    * Publish a fully constructed, unlinked node in the adding state.
    *
    * The caller allocates the node before this operation takes any list locks.
@@ -1476,9 +1529,12 @@ class Skip_list_region_map
   /**
    * Perform the skip-list detach transaction.
    *
-   * A region can be removed completely or shortened at either endpoint. A
-   * detach from the middle, which requires a second node for the suffix, is
-   * left unchanged and returns -L4_ENOSYS.
+   * A region can be removed completely, shortened at either endpoint, or split
+   * around a detached middle interval. A split allocates its suffix only after
+   * making the original node transitional, but before any handler callback.
+   * Allocation failure can therefore restore the unchanged node to Live;
+   * after allocation succeeds, the original range reserves both retained
+   * pieces until they are published together.
    *
    * The transition to Deleting is the logical removal point. It prevents new
    * content-lock handoffs while the still-linked node continues to reserve its
@@ -1505,10 +1561,13 @@ class Skip_list_region_map
     L4Re::Util::Region mapped;
     L4Re::Util::Region detached;
     L4Re::Util::Region remaining;
+    L4Re::Util::Region suffix;
     Hdlr handler;
     Region_node *node;
+    Region_node *suffix_node = nullptr;
     unsigned char height;
     bool remove_node = false;
+    bool split_node = false;
     bool advance_handler = false;
 
     for (;;)
@@ -1552,8 +1611,19 @@ class Skip_list_region_map
           }
         else
           {
-            // Cutting a range out of the middle requires a suffix node.
-            return -L4_ENOSYS;
+            // Retain a prefix in the original node and prepare a new suffix.
+            // The private suffix is allocated after structural locks have
+            // been released, while the original range remains reserved.
+            detached = query;
+            remaining = L4Re::Util::Region(
+              mapped.start(), detached.start() - 1, mapped.name(),
+              mapped.name_len(), mapped.backing_offset());
+
+            l4_addr_t suffix_offset = detached.end() + 1 - mapped.start();
+            suffix = L4Re::Util::Region(
+              detached.end() + 1, mapped.end(), mapped.name(),
+              mapped.name_len(), mapped.backing_offset() + suffix_offset);
+            split_node = true;
           }
 
         height = node->height;
@@ -1568,14 +1638,37 @@ class Skip_list_region_map
         break;
       }
 
+    if (split_node)
+      {
+        // Allocate while previously admitted readers can still finish. The
+        // private adding node receives its final handler after they drain.
+        suffix_node = make_region_node(suffix, Hdlr());
+        if (!suffix_node)
+          {
+            // No callback or content update has happened yet. The original
+            // node can be made visible with its old contents intact.
+            Mutex_guard node_guard(node->links.lock);
+            l4_assert(node->state == Region_state::Replacing);
+            node->state = Region_state::Live;
+            return -L4_ENOMEM;
+          }
+      }
+
     // This transaction owns the still-linked transitional node, so it cannot
-    // be reclaimed. Its state prevents new content readers; taking the content
-    // write lock here only waits for readers admitted while the node was live.
+    // be reclaimed. Its state prevents new content readers; the content write
+    // lock only waits for readers admitted while the node was live and remains
+    // held through the handler callbacks.
     bool unmapped;
     {
       Locked_region_write locked;
       locked.lock(node);
       handler = locked.handler();
+
+      if (split_node)
+        {
+          l4_addr_t suffix_offset = suffix.start() - mapped.start();
+          suffix_node->handler = handler + suffix_offset;
+        }
 
       if (handler.flags()
           & (L4Re::Rm::F::Anonymous | L4Re::Rm::F::Private))
@@ -1604,79 +1697,97 @@ class Skip_list_region_map
 
     // The transitional state excludes new content users and the write lock
     // above drained all previous users. Complete removal needs the incoming
-    // predecessor locks to unlink the node. A replacement remains linked and
-    // owned by this operation, so its own structural lock is sufficient to
-    // publish the shortened range.
+    // predecessor locks to unlink the node. An endpoint replacement remains
+    // linked and needs only its own lock. A split additionally locks
+    // predecessors only when its suffix tower exceeds the original height.
     {
       Locked_predecessors position;
       if (remove_node)
         lock_predecessors(mapped, height, position);
+      else if (split_node && suffix_node->height > height)
+        // The original node protects the shared tower levels. Only a taller
+        // suffix needs predecessor locks for its additional links.
+        lock_predecessors(mapped, suffix_node->height, position);
 
       Mutex_guard node_guard(node->links.lock);
 
-      Region_node *next;
-      if (remove_node)
+      if (split_node)
         {
-          l4_assert(node->state == Region_state::Deleting);
+          publish_region_split(node, remaining, suffix_node, position);
 
-          for (unsigned level = 0; level < height; ++level)
-            l4_assert(position.predecessors[level]->next[level] == node);
-
-          for (unsigned level = 0; level < height; ++level)
-            position.predecessors[level]->next[level]
-              = node->links.next[level];
-
-          next = position.predecessors[0]->next[0];
+          // A split consumes a query strictly contained by the old node. The
+          // new suffix begins after the query, so there can be no further
+          // overlap to report.
+          l4_assert(query < suffix_node->range);
         }
       else
         {
-          l4_assert(node->state == Region_state::Replacing);
-
-          // Shortening either endpoint preserves the node's ordering between
-          // the same neighbors. Its height remains valid and the tower does
-          // not need to be rebuilt.
-          node->range = remaining;
-          node->state = Region_state::Live;
-          next = node->links.next[0];
-        }
-
-      // The updated node was the first overlap and no longer intersects the
-      // query. Any further live overlap must be at or after its successor.
-      // Lock each successor before inspecting its protected range and state.
-      if (next)
-        next->links.lock.lock();
-
-      while (next)
-        {
-          if (query < next->range)
+          Region_node *next;
+          if (remove_node)
             {
-              next->links.lock.unlock();
-              break;
+              l4_assert(node->state == Region_state::Deleting);
+
+              for (unsigned level = 0; level < height; ++level)
+                l4_assert(position.predecessors[level]->next[level] == node);
+
+              for (unsigned level = 0; level < height; ++level)
+                position.predecessors[level]->next[level]
+                  = node->links.next[level];
+
+              next = position.predecessors[0]->next[0];
+            }
+          else
+            {
+              l4_assert(node->state == Region_state::Replacing);
+
+              // Shortening either endpoint preserves the node's ordering
+              // between the same neighbors. Its height remains valid and the
+              // tower does not need to be rebuilt.
+              node->range = remaining;
+              node->state = Region_state::Live;
+              next = node->links.next[0];
             }
 
-          if (next->state == Region_state::Live)
+          // The updated node was the first overlap and no longer intersects
+          // the query. Any further live overlap must be at or after its
+          // successor. Lock each successor before inspecting its protected
+          // range and state.
+          if (next)
+            next->links.lock.lock();
+
+          while (next)
             {
-              detach_again = true;
+              if (query < next->range)
+                {
+                  next->links.lock.unlock();
+                  break;
+                }
+
+              if (next->state == Region_state::Live)
+                {
+                  detach_again = true;
+                  next->links.lock.unlock();
+                  break;
+                }
+
+              if (next->state == Region_state::Replacing)
+                {
+                  // Waiting here would block this replacement's incoming
+                  // predecessor and prevent it from publishing its final
+                  // range. Release our position first and retry the lookup
+                  // below.
+                  rescan_detach_again = true;
+                  next->links.lock.unlock();
+                  break;
+                }
+
+              Region_node *successor = next->links.next[0];
+              if (successor)
+                successor->links.lock.lock();
+
               next->links.lock.unlock();
-              break;
+              next = successor;
             }
-
-          if (next->state == Region_state::Replacing)
-            {
-              // Waiting here would block this replacement's incoming
-              // predecessor and prevent it from publishing its final range.
-              // Release our position first and retry the lookup below.
-              rescan_detach_again = true;
-              next->links.lock.unlock();
-              break;
-            }
-
-          Region_node *successor = next->links.next[0];
-          if (successor)
-            successor->links.lock.lock();
-
-          next->links.lock.unlock();
-          next = successor;
         }
     }
 
@@ -1689,13 +1800,15 @@ class Skip_list_region_map
         detach_again = lock_region(query, next) >= 0;
       }
 
-    int ret = remove_node ? L4Re::Rm::Detached_ds : L4Re::Rm::Kept_ds;
+    int ret = remove_node ? L4Re::Rm::Detached_ds
+              : split_node ? L4Re::Rm::Split_ds
+                           : L4Re::Rm::Kept_ds;
     if (unmapped)
       ret |= L4Re::Rm::Unmapped_range;
 
     if (hdlr)
       {
-        if (remove_node)
+        if (remove_node || split_node)
           *hdlr = handler;
         else
           *hdlr = Hdlr();
