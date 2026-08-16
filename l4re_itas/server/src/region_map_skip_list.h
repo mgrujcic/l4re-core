@@ -1927,6 +1927,42 @@ public:
     return areas.remove(addr) == 0;
   }
 
+  /** Return the debug information stored for the region containing `addr`. */
+  l4_ret_t get_info(l4_addr_t addr, char *name, unsigned name_capacity,
+                    unsigned &name_len,
+                    L4Re::Rm::Offset &backing_offset) const noexcept
+  {
+#ifdef CONFIG_L4RE_REGION_INFO
+    if (!name || name_capacity == 0)
+      return -L4_EINVAL;
+
+    Locked_region_read locked;
+    l4_ret_t err = lock_region(Key_type(addr), locked);
+    if (err < 0)
+      return err;
+
+    Key_type const &region = locked.range();
+    backing_offset = region.backing_offset();
+
+    char const *src = region.name();
+    unsigned src_len = region.name_len();
+    unsigned i;
+    for (i = 0; i < src_len && i < name_capacity - 1; ++i)
+      name[i] = src[i];
+
+    name_len = i + 1;
+    name[i] = '\0';
+    return L4_EOK;
+#else
+    (void)addr;
+    (void)name;
+    (void)name_capacity;
+    (void)name_len;
+    (void)backing_offset;
+    return -L4_ENOSYS;
+#endif
+  }
+
   l4_ret_t get_areas(l4_addr_t addr, L4Re::Rm::Area *areas,
                      unsigned max) const noexcept
   {
