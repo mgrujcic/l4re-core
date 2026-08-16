@@ -7,6 +7,7 @@
 
 #include <l4/cxx/avl_map>
 #include <l4/cxx/std_alloc>
+#include <l4/re/util/region_mapping_rescue>
 #include <l4/re/util/region_mapping_types>
 #include <l4/sys/assert.h>
 #include <l4/sys/consts.h>
@@ -334,6 +335,9 @@ class Skip_list_region_map
   using Region_allocator = Alloc<Region_node>;
 
   Area_index _areas;
+  // Rescue-jump access is externally serialized and independent of both
+  // region-map indices.
+  L4Re::Util::Rescue_map<Alloc> _rescue_map;
   List_head _region_head;
   Region_allocator _region_alloc;
   // Soft next-fit hint for ordinary searches that start at min_addr().
@@ -2065,6 +2069,19 @@ public:
 
     return num;
   }
+
+  /** Register a rescue jump for the half-open range [pc_begin, pc_end). */
+  l4_ret_t add_rescue_jump(l4_addr_t pc_begin, l4_addr_t pc_end,
+                           l4_addr_t rescue_pc) noexcept
+  { return _rescue_map.add(pc_begin, pc_end, rescue_pc); }
+
+  /** Return the registered rescue PC for `pc`, or zero if none exists. */
+  l4_addr_t find_rescue_jump(l4_addr_t pc) const noexcept
+  { return _rescue_map.find(pc); }
+
+  /** Remove the rescue jump whose range contains `pc`. */
+  l4_ret_t remove_rescue_jump(l4_addr_t pc) noexcept
+  { return _rescue_map.remove(pc); }
 
   /**
    * Attach a region at an exact or automatically selected address.
