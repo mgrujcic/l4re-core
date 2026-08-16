@@ -21,6 +21,7 @@ EXTRA_TARGET +=      \
   region_mapping     \
   region_mapping_direct_svr \
   region_mapping_ops \
+  region_mapping_rescue \
   region_mapping_svr \
   region_mapping_types \
   reply_cap_hooks    \

@@ -1,0 +1,68 @@
+// -*- Mode: C++ -*-
+// vim:ft=cpp
+/**
+ * \file
+ * \brief Rescue-jump range handling for region maps.
+ */
+/*
+ * Copyright (C) 2026 Kernkonzept GmbH.
+ * Author(s): Jan Klötzke <jan.kloetzke@kernkonzept.com>
+ *
+ * License: see LICENSE.spdx (in this directory or the directories above)
+ */
+
+#pragma once
+
+#include <l4/cxx/avl_map>
+#include <l4/re/util/region_mapping_types>
+#include <l4/sys/err.h>
+
+namespace L4Re { namespace Util {
+
+/**
+ * Independent interval map for registered rescue jumps.
+ *
+ * Synchronization is deliberately left to the owning region map because
+ * rescue-jump access does not necessarily follow the region-index locking
+ * policy.
+ */
+template<template<typename T> class Alloc>
+class Rescue_map
+{
+  using Tree = cxx::Avl_map<Region, l4_addr_t, cxx::Lt_functor, Alloc>;
+
+  Tree _ranges;
+
+public:
+  l4_ret_t add(l4_addr_t pc_begin, l4_addr_t pc_end,
+               l4_addr_t rescue_pc) noexcept
+  {
+    if (pc_begin >= pc_end)
+      return -L4_EINVAL;
+
+    Region key(pc_begin, pc_end - 1);
+    if (_ranges.find_node(key))
+      return -L4_EEXIST;
+    if (_ranges.insert(key, rescue_pc).second)
+      return -L4_ENOMEM;
+
+    return L4_EOK;
+  }
+
+  l4_addr_t find(l4_addr_t pc) const noexcept
+  {
+    auto n = _ranges.find_node(Region(pc));
+    if (!n)
+      return 0;
+    return n->second;
+  }
+
+  l4_ret_t remove(l4_addr_t pc) noexcept
+  {
+    if (_ranges.remove(Region(pc)))
+      return -L4_ENOENT;
+    return L4_EOK;
+  }
+};
+
+}}
