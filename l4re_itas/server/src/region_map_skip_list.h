@@ -2254,6 +2254,29 @@ public:
     return L4_EOK;
   }
 
+  /** Page in a range using a content-locked region snapshot. */
+  l4_ret_t page_in(l4_addr_t min_addr, l4_addr_t max_addr,
+                   L4Re::Rm::Region_flags rights,
+                   typename Hdlr::Map_result *map_res)
+  {
+    Locked_region_read locked;
+    l4_ret_t err = lock_region(Key_type(min_addr), locked);
+    if (err < 0)
+      return err;
+
+    Hdlr const &handler = locked.handler();
+    L4Re::Rm::Region_flags region_flags = handler.flags();
+    if (region_flags & (L4Re::Rm::F::Kernel | L4Re::Rm::F::Reserved))
+      return -L4_ENODEV;
+
+    // Cannot request more rights than the region was attached with.
+    if ((region_flags & rights) != rights)
+      return -L4_EACCESS;
+
+    l4_addr_t end = cxx::min(max_addr, locked.range().end());
+    return handler.page_in(locked.range(), min_addr, end, rights, map_res);
+  }
+
   /**
    * Find a mapped region or area without exposing index nodes or handlers.
    *
