@@ -884,6 +884,27 @@ class Skip_list_region_map
       return true;
     }
 
+    bool next_is_replacing() const noexcept
+    { return _next && _next->state == Region_state::Replacing; }
+
+    /** Copy the current live region and its handler flags without advancing. */
+    bool copy_next_if_live(L4Re::Rm::Region &region) const noexcept
+    {
+      if (!_next || _next->state != Region_state::Live)
+        return false;
+
+      l4_assert(_anchor == &_next->links);
+
+      // No content lock is needed here. The structural lock keeps the node
+      // Live, and every handler replacement first makes the node transitional
+      // under this lock. The handler therefore remains stable until the copy
+      // finishes.
+      region.start = _next->range.start();
+      region.end = _next->range.end();
+      region.flags = _next->handler.flags();
+      return true;
+    }
+
     void advance_to(L4Re::Util::Region const &candidate) noexcept
     {
       l4_assert(candidate.start() >= _position);
@@ -1961,6 +1982,62 @@ public:
     (void)backing_offset;
     return -L4_ENOSYS;
 #endif
+  }
+
+  /**
+   * Enumerate live regions using a lock-coupled forward scan.
+   *
+   * Each returned entry is stable while it is copied, but the complete batch
+   * is not a linearizable snapshot: concurrent changes behind the cursor are
+   * not revisited. A replacing node resets the cursor at the current address
+   * so its final retained range is not skipped. A stronger snapshot could
+   * retain all relevant structural locks until the batch has been copied, at
+   * the cost of blocking concurrent updates; existing consumers do not require
+   * those stronger semantics.
+   */
+  l4_ret_t get_regions(l4_addr_t addr, L4Re::Rm::Region *regions,
+                       unsigned max) const noexcept
+  {
+    if (!regions && max)
+      return -L4_EINVAL;
+
+    unsigned num = 0;
+    for (;;)
+      {
+        bool retry = false;
+        {
+          Region_scan_cursor cursor(*this, Key_type(addr));
+          while (num < max)
+            {
+              Key_type range;
+              if (!cursor.next(range))
+                return num;
+
+              if (cursor.next_is_replacing())
+                {
+                  // Replacing does not reveal the final retained range. Drop
+                  // its structural lock before retrying so the updater can
+                  // publish that range.
+                  retry = true;
+                  break;
+                }
+
+              if (cursor.copy_next_if_live(regions[num]))
+                ++num;
+
+              // Adding and deleting nodes are not returned, but advancing
+              // past their reserved ranges keeps this scan monotonic.
+              if (range.end() >= max_addr())
+                return num;
+
+              addr = range.end() + 1;
+              cursor.advance_to(Key_type(addr));
+            }
+        }
+
+        if (!retry)
+          return num;
+      }
   }
 
   l4_ret_t get_areas(l4_addr_t addr, L4Re::Rm::Area *areas,
