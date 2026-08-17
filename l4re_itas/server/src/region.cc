@@ -500,22 +500,17 @@ Region_map::page_in(l4_addr_t min_addr, l4_addr_t max_addr,
   l4_addr_t addr = min_addr;
   while (addr < max_addr)
     {
-      auto r = find(Region(addr));
-      if (!r)
-        return -L4_ENOMEM;
-
-      // Cannot request more rights than with what the region was attached in
-      // the first place.
-      if ((r->second.flags() & rights) != rights)
-        return -L4_EACCESS;
-
-      l4_addr_t start = addr;
-      l4_addr_t end = cxx::min(max_addr, r->first.end());
-      l4_ret_t err = r->second.page_in(r->first, start, end, rights, nullptr);
+      // Page one region at a time. The backend returns the copied end from the
+      // same locked lookup used for paging, so no node or lock has to escape.
+      l4_addr_t region_end;
+      l4_ret_t err = Base::page_in(addr, max_addr, rights, nullptr, region_end);
       if (err < 0)
         return err;
 
-      addr = r->first.end() + 1;
+      if (region_end >= max_addr)
+        return L4_EOK;
+
+      addr = region_end + 1;
     }
 
   return L4_EOK;

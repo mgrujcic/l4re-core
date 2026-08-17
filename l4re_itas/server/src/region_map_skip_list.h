@@ -2254,10 +2254,18 @@ public:
     return L4_EOK;
   }
 
-  /** Page in a range using a content-locked region snapshot. */
+  /**
+   * Page in a range using a content-locked region snapshot.
+   *
+   * On success, `region_end` receives the copied end of the containing region.
+   * This gives a caller a stable traversal bound without exposing the node or
+   * overloading the handler-specific mapping result. The output remains
+   * unchanged if lookup or paging fails.
+   */
   l4_ret_t page_in(l4_addr_t min_addr, l4_addr_t max_addr,
                    L4Re::Rm::Region_flags rights,
-                   typename Hdlr::Map_result *map_res)
+                   typename Hdlr::Map_result *map_res,
+                   l4_addr_t &region_end)
   {
     Locked_region_read locked;
     l4_ret_t err = lock_region(Key_type(min_addr), locked);
@@ -2274,7 +2282,19 @@ public:
       return -L4_EACCESS;
 
     l4_addr_t end = cxx::min(max_addr, locked.range().end());
-    return handler.page_in(locked.range(), min_addr, end, rights, map_res);
+    err = handler.page_in(locked.range(), min_addr, end, rights, map_res);
+    if (err >= 0)
+      region_end = locked.range().end();
+
+    return err;
+  }
+
+  l4_ret_t page_in(l4_addr_t min_addr, l4_addr_t max_addr,
+                   L4Re::Rm::Region_flags rights,
+                   typename Hdlr::Map_result *map_res)
+  {
+    l4_addr_t region_end;
+    return page_in(min_addr, max_addr, rights, map_res, region_end);
   }
 
   /**

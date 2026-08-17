@@ -602,9 +602,18 @@ public:
     return L4_EOK;
   }
 
+  /**
+   * Page in the part of one mapped region starting at `min_addr`.
+   *
+   * On success, `region_end` receives the copied end of the containing region.
+   * This is deliberately separate from `map_res`: a mapping result may describe
+   * only one flexpage and therefore does not provide a generic traversal bound.
+   * The output remains unchanged if lookup or paging fails.
+   */
   l4_ret_t page_in(l4_addr_t min_addr, l4_addr_t max_addr,
                    L4Re::Rm::Region_flags rights,
-                   typename Hdlr::Map_result *map_res)
+                   typename Hdlr::Map_result *map_res,
+                   l4_addr_t &region_end)
   {
     // We'll try to map one flexpage...
     if (auto r = find(Region(min_addr)))
@@ -621,10 +630,22 @@ public:
         if ((r_flags & rights) != rights)
           return -L4_EACCESS;
 
-        return r->second.page_in(r->first, start, end, rights, map_res);
+        l4_ret_t err = r->second.page_in(r->first, start, end, rights, map_res);
+        if (err >= 0)
+          region_end = r->first.end();
+
+        return err;
       }
     else
       return -L4_ENOENT;
+  }
+
+  l4_ret_t page_in(l4_addr_t min_addr, l4_addr_t max_addr,
+                   L4Re::Rm::Region_flags rights,
+                   typename Hdlr::Map_result *map_res)
+  {
+    l4_addr_t region_end;
+    return page_in(min_addr, max_addr, rights, map_res, region_end);
   }
 };
 
