@@ -1351,6 +1351,7 @@ class Skip_list_region_map
     return false;
   }
 
+public:
   /**
    * Add a region as one creator-owned attach transaction.
    *
@@ -1385,6 +1386,7 @@ class Skip_list_region_map
     return finish_region_attach(node, attached);
   }
 
+private:
   /**
    * Search for and add a region within the inclusive interval [lower, end].
    *

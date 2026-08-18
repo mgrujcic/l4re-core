@@ -457,37 +457,6 @@ Region_handler::detached(l4_addr_t beg, l4_addr_t end) const noexcept
   return true;
 }
 
-void
-Region_map::debug_dump(unsigned long /*function*/) const
-{
-  printf("Region mapping: limits [%lx-%lx]\n", min_addr(), max_addr());
-  printf(" Area map:\n");
-  for (Region_map::Const_iterator i = area_begin(); i != area_end(); ++i)
-    printf("  [%10lx-%10lx] -> flags=%x\n",
-           i->first.start(), i->first.end(), i->second.flags());
-
-  printf(" Region map:\n");
-  for (Region_map::Const_iterator i = begin(); i != end(); ++i)
-    {
-      unsigned f = i->second.flags();
-      char r[9];
-      r[0] = f & L4Re::Rm::F::Anonymous   ? 'A' : '-';
-      r[1] = f & L4Re::Rm::F::Private     ? 'P' : '-';
-      r[2] = f & L4Re::Rm::F::Reserved    ? 'R' : '-';
-      r[3] = f & L4Re::Rm::F::Pager       ? '^' : '-';
-      r[4] = f & L4Re::Rm::F::Kernel      ? 'K' : '-';
-      r[5] = f & L4Re::Rm::F::R ? 'r' : '-';
-      r[6] = f & L4Re::Rm::F::W ? 'w' : '-';
-      r[7] = f & L4Re::Rm::F::X ? 'x' : '-';
-      r[8] = '\0';
-      printf("  %010lx-%010lx ds=%04lx@%07llx %s/%04x %07llx: %.*s \n",
-             i->first.start(), i->first.end(),
-             i->second.memory().cap() >> L4_CAP_SHIFT, i->second.offset(),
-             r, i->second.flags(),
-             i->first.backing_offset(), i->first.name_len(), i->first.name());
-    }
-}
-
 l4_ret_t
 Region_map::page_in(l4_addr_t min_addr, l4_addr_t max_addr,
                     L4Re::Rm::Region_flags rights)
@@ -688,7 +657,6 @@ l4_ret_t
 Region_map_svr::page_in(l4_addr_t min_addr, l4_addr_t max_addr,
                         L4Re::Rm::Region_flags rights)
 {
-  Rw_lock_read_scope scope(_lock);
   return _region_map.page_in(min_addr, max_addr, rights);
 }
 

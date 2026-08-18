@@ -27,6 +27,7 @@
 #include "ds_cap_ref.h"
 #include "ffi.h"
 #include "lock.h"
+#include "region_map_skip_list.h"
 
 inline void *operator new (size_t s, cxx::Nothrow const &) noexcept { return malloc(s); }
 inline void operator delete (void *p, cxx::Nothrow const &) noexcept { return free(p); }
@@ -133,12 +134,12 @@ using Region_map_interface =
 
 
 class Region_map
-: public L4Re::Util::Region_map<Region_handler, cxx::New_allocator>,
+: public Skip_list_region_map<Region_handler, cxx::New_allocator>,
   public L4Re::Util::Rm_server<Region_map, Dbg>,
   public L4Re::Util::Rm_direct_server<Region_map>
 {
 private:
-  typedef L4Re::Util::Region_map<Region_handler, cxx::New_allocator> Base;
+  typedef Skip_list_region_map<Region_handler, cxx::New_allocator> Base;
 
   l4_ret_t retain_ds(l4_cap_idx_t client_cap_idx,
                      Ds_cap_references::Ds_cap_ref *ds)
@@ -194,7 +195,6 @@ public:
 
   void init();
 
-  void debug_dump(unsigned long function) const;
   l4_ret_t page_in(l4_addr_t min_addr, l4_addr_t max_addr,
                    L4Re::Rm::Region_flags rights);
 
@@ -256,24 +256,16 @@ public:
 
   l4_addr_t attach_area(l4_addr_t addr, unsigned long size,
                    L4Re::Rm::Flags flags = L4Re::Rm::Flags(0)) noexcept
-  {
-    Rw_lock_write_scope scope(_lock);
-    return _region_map.attach_area(addr, size, flags);
-  }
+  { return _region_map.attach_area(addr, size, flags); }
 
   bool detach_area(l4_addr_t addr) noexcept
-  {
-    Rw_lock_write_scope scope(_lock);
-    return _region_map.detach_area(addr);
-  }
+  { return _region_map.detach_area(addr); }
 
   void *attach(void *addr, l4_size_t size, L4::Cap<L4Re::Dataspace> mem,
                L4Re::Rm::Flags flags, char align = L4_PAGESHIFT,
                char const *name = nullptr, unsigned name_len = 0,
                L4Re::Rm::Offset backing_offset = 0)
   {
-    Rw_lock_write_scope scope(_lock);
-
     Region_handler handler(Ds_cap_references::Ds_cap_ref(mem), mem.cap(), 0,
                            flags.region_flags());
     if (handler.init(&_region_map, size) < 0)
@@ -307,22 +299,17 @@ public:
                  unsigned char align, l4_cap_idx_t client_cap_idx,
                  L4::Ipc::String<> name, L4Re::Rm::Offset backing_offset)
   {
-    Rw_lock_write_scope scope(_lock);
     return _region_map.op_attach(rights, start, size, flags, ds_cap, offs,
                                  align, client_cap_idx, name, backing_offset);
   }
 
   long op_free_area(L4Re::Rm::Rights rights, l4_addr_t start)
-  {
-    Rw_lock_write_scope scope(_lock);
-    return _region_map.op_free_area(rights, start);
-  }
+  { return _region_map.op_free_area(rights, start); }
 
   long op_find(L4Re::Rm::Rights rights, l4_addr_t &addr, unsigned long &size,
                L4Re::Rm::Flags &flags, L4Re::Rm::Offset &offset,
                L4::Cap<L4Re::Dataspace> &m)
   {
-    Rw_lock_read_scope scope(_lock);
     return _region_map.op_find(rights, addr, size, flags, offset, m);
   }
 
@@ -331,7 +318,6 @@ public:
                  l4_addr_t &start, l4_addr_t &rsize,
                  l4_cap_idx_t &mem_cap)
   {
-    Rw_lock_write_scope scope(_lock);
     return _region_map.op_detach(rights, addr, size, flags, start, rsize,
                                  mem_cap);
   }
@@ -340,21 +326,18 @@ public:
                        unsigned long size, L4Re::Rm::Flags flags,
                        unsigned char align)
   {
-    Rw_lock_write_scope scope(_lock);
     return _region_map.op_reserve_area(rights, start, size, flags, align);
   }
 
   long op_get_regions(L4Re::Rm::Rights rights, l4_addr_t addr,
                       L4::Ipc::Ret_array<L4Re::Rm::Region> regions)
   {
-    Rw_lock_read_scope scope(_lock);
     return _region_map.op_get_regions(rights, addr, regions);
   }
 
   long op_get_areas(L4Re::Rm::Rights rights, l4_addr_t addr,
                     L4::Ipc::Ret_array<L4Re::Rm::Area> areas)
   {
-    Rw_lock_read_scope scope(_lock);
     return _region_map.op_get_areas(rights, addr, areas);
   }
 
@@ -362,7 +345,6 @@ public:
                    L4::Ipc::String<char> &name,
                    L4Re::Rm::Offset &backing_offset)
   {
-    Rw_lock_read_scope scope(_lock);
     return _region_map.op_get_info(rights, addr, name, backing_offset);
   }
 
@@ -397,10 +379,7 @@ public:
 
   l4_ret_t op_page_fault(L4::Pager::Rights rights, l4_umword_t addr,
                          l4_umword_t pc, L4::Ipc::Opt<L4::Ipc::Snd_fpage> &fp)
-  {
-    Rw_lock_read_scope scope(_lock);
-    return _region_map.op_page_fault(rights, addr, pc, fp);
-  }
+  { return _region_map.op_page_fault(rights, addr, pc, fp); }
 
   l4_ret_t op_io_page_fault(L4::Io_pager::Rights,
                             l4_fpage_t io_pfa, l4_umword_t pc,
@@ -415,9 +394,10 @@ public:
 
   l4_ret_t op_debug(L4Re::Debug_obj::Rights, unsigned long function)
   {
-    Rw_lock_read_scope scope(_lock);
-    _region_map.debug_dump(function);
-    return 0;
+    // The old dump traversed the AVL implementation directly. Keep the
+    // operation explicit until the skip-list backend gets its own dump.
+    (void)function;
+    return -L4_ENOSYS;
   }
 
   // L4Re::Direct_rm API
@@ -430,7 +410,6 @@ public:
                 unsigned name_len,
                 L4Re::Rm::Offset backing_offset) noexcept override
   {
-    Rw_lock_write_scope scope(_lock);
     return _region_map.direct_attach(start, size, flags, mem, offs, align,
                                      client_cap_idx, name, name_len,
                                      backing_offset);
@@ -441,7 +420,6 @@ public:
                 l4_addr_t &start, l4_addr_t &rsize,
                 l4_cap_idx_t &mem_cap) noexcept override
   {
-    Rw_lock_write_scope scope(_lock);
     return _region_map.direct_detach(addr, size, flags, start, rsize, mem_cap);
   }
 
@@ -450,22 +428,17 @@ public:
                       L4Re::Rm::Flags flags,
                       unsigned char align) noexcept override
   {
-    Rw_lock_write_scope scope(_lock);
     return _region_map.direct_reserve_area(start, size, flags, align);
   }
 
   l4_ret_t direct_free_area(l4_addr_t addr) noexcept override
-  {
-    Rw_lock_write_scope scope(_lock);
-    return _region_map.direct_free_area(addr);
-  }
+  { return _region_map.direct_free_area(addr); }
 
   l4_ret_t
   direct_find(l4_addr_t &addr, unsigned long &size,
               L4Re::Rm::Offset &offset, L4Re::Rm::Flags &flags,
               L4::Cap<L4Re::Dataspace> &mem) noexcept override
   {
-    Rw_lock_read_scope scope(_lock);
     return _region_map.direct_find(addr, size, offset, flags, mem);
   }
 
@@ -474,7 +447,6 @@ public:
                   unsigned &name_len,
                   L4Re::Rm::Offset &backing_offset) noexcept override
   {
-    Rw_lock_read_scope scope(_lock);
     return _region_map.direct_get_info(addr, name, name_capacity, name_len,
                                        backing_offset);
   }
@@ -488,5 +460,4 @@ private:
                        L4Re::Rm::Region_flags rights);
 
   Region_map _region_map;
-  mutable Rw_lock _lock;
 };
