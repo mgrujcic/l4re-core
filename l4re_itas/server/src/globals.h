@@ -22,7 +22,9 @@ namespace Global
 {
   enum
   {
-    Max_local_rm_caps = 1024,
+    // Skip-list nodes currently use semaphore-backed structural and content
+    // locks, so region-map stress tests need substantially more cap slots.
+    Max_local_rm_caps = 16384,
     Local_task_cap    = 0,
   };
 
