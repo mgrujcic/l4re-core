@@ -89,7 +89,7 @@ class Skip_list_region_map
   struct Forward_links
   {
     /// Protects links, and the containing node's range and lifecycle state.
-    mutable Mutex lock;
+    mutable Structural_lock lock;
     Region_node *next[Max_height] = {};
   };
 
@@ -786,7 +786,7 @@ class Skip_list_region_map
     if (!next)
       return false;
 
-    Mutex_guard next_guard(next->links.lock);
+    Structural_lock_guard next_guard(next->links.lock);
     return !(range < next->range);
   }
 
@@ -1214,7 +1214,7 @@ class Skip_list_region_map
     l4_assert(suffix->state == Region_state::Adding);
     l4_assert(prefix < suffix->range);
 
-    Mutex_guard suffix_guard(suffix->links.lock);
+    Structural_lock_guard suffix_guard(suffix->links.lock);
 
     for (unsigned level = 0; level < suffix->height; ++level)
       {
@@ -1267,7 +1267,7 @@ class Skip_list_region_map
 
     // The node is not reachable yet. Locking it after its predecessors places
     // it at its future position in the structural lock order.
-    Mutex_guard node_guard(node->links.lock);
+    Structural_lock_guard node_guard(node->links.lock);
 
     Region_node *successor = position.predecessors[0]->next[0];
     if (!successor)
@@ -1276,7 +1276,7 @@ class Skip_list_region_map
         return L4_EOK;
       }
 
-    Mutex_guard successor_guard(successor->links.lock);
+    Structural_lock_guard successor_guard(successor->links.lock);
     if (!(node->range < successor->range))
       return -L4_EEXIST;
 
@@ -1306,7 +1306,7 @@ class Skip_list_region_map
       Locked_predecessors position;
       lock_predecessors(node->range, node->height, position);
 
-      Mutex_guard node_guard(node->links.lock);
+      Structural_lock_guard node_guard(node->links.lock);
 
       l4_assert(node->state == Region_state::Adding);
       for (unsigned level = 0; level < node->height; ++level)
@@ -1333,7 +1333,7 @@ class Skip_list_region_map
   {
     l4_assert(node);
 
-    Mutex_guard guard(node->links.lock);
+    Structural_lock_guard guard(node->links.lock);
     l4_assert(node->state == Region_state::Adding);
     node->state = Region_state::Live;
   }
@@ -1604,7 +1604,7 @@ private:
         if (!node)
           return -L4_ENOENT;
 
-        Mutex_guard node_guard(node->links.lock);
+        Structural_lock_guard node_guard(node->links.lock);
 
         if (node->state != Region_state::Live)
           {
@@ -1674,7 +1674,7 @@ private:
           {
             // No callback or content update has happened yet. The original
             // node can be made visible with its old contents intact.
-            Mutex_guard node_guard(node->links.lock);
+            Structural_lock_guard node_guard(node->links.lock);
             l4_assert(node->state == Region_state::Replacing);
             node->state = Region_state::Live;
             return -L4_ENOMEM;
@@ -1736,7 +1736,7 @@ private:
         // suffix needs predecessor locks for its additional links.
         lock_predecessors(mapped, suffix_node->height, position);
 
-      Mutex_guard node_guard(node->links.lock);
+      Structural_lock_guard node_guard(node->links.lock);
 
       if (split_node)
         {

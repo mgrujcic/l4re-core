@@ -10,6 +10,60 @@
 #include <l4/sys/semaphore>
 
 /**
+ * Capability-free adaptive lock for short region-map structural updates.
+ *
+ * This lock deliberately has no kernel-backed wait queue. Contenders first
+ * spin, because the protected skip-list link updates are expected to finish
+ * quickly, and then yield their current time slice to avoid spinning without
+ * bound. Yielding does not provide priority inheritance. Consequently, code
+ * holding this lock must not invoke callbacks, RPCs, or unrelated blocking
+ * operations. Ordered lock coupling may wait for the next structural lock
+ * while retaining the current one.
+ *
+ * This is only an initial implementation. With fixed-priority scheduling, a
+ * higher-priority waiter may keep running instead of the lower-priority lock
+ * owner, preventing the owner from releasing the lock. This is particularly
+ * problematic because an update may retain up to 20 structural locks. Replace
+ * this lock with a queue-based implementation that can block waiters.
+ */
+class Structural_lock
+{
+public:
+  Structural_lock() noexcept = default;
+
+  Structural_lock(Structural_lock const &) = delete;
+  Structural_lock &operator=(Structural_lock const &) = delete;
+
+  void lock() noexcept;
+  void unlock() noexcept;
+
+private:
+  static constexpr unsigned Spin_limit = 64;
+
+  bool try_lock() noexcept;
+
+  unsigned _status = 0;
+};
+
+class Structural_lock_guard
+{
+  Structural_lock &_lock;
+
+public:
+  explicit Structural_lock_guard(Structural_lock &lock) noexcept
+  : _lock(lock)
+  { lock.lock(); }
+
+  ~Structural_lock_guard() noexcept
+  { _lock.unlock(); }
+
+  Structural_lock_guard(Structural_lock_guard const &) = delete;
+  Structural_lock_guard(Structural_lock_guard &&) = delete;
+  Structural_lock_guard &operator=(Structural_lock_guard const &) = delete;
+  Structural_lock_guard &operator=(Structural_lock_guard &&) = delete;
+};
+
+/**
  * A reader-writer lock.
  *
  * The implementation relies just on kernel primitives. We cannot use pthread

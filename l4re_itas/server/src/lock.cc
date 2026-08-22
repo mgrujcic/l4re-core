@@ -7,9 +7,63 @@
 #include <l4/re/env>
 #include <l4/re/error_helper>
 #include <l4/sys/debugger.h>
+#include <l4/sys/thread.h>
 
 #include "lock.h"
 #include "globals.h"
+
+namespace {
+
+/** Give the processor a hint while retaining a pure polling fallback. */
+inline void spin_pause() noexcept
+{
+#if defined(__i386__) || defined(__x86_64__)
+  __asm__ __volatile__("pause");
+#elif defined(__arm__) || defined(__aarch64__)
+  __asm__ __volatile__("yield");
+#else
+  __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+}
+
+bool Structural_lock::try_lock() noexcept
+{
+  unsigned expected = 0;
+  return __atomic_compare_exchange_n(&_status, &expected, 1, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+void Structural_lock::lock() noexcept
+{
+  if (try_lock())
+    return;
+
+  unsigned spins = 0;
+  for (;;)
+    {
+      // Poll before attempting another exchange so that waiters do not
+      // continuously request exclusive ownership of the lock's cache line.
+      if (__atomic_load_n(&_status, __ATOMIC_RELAXED) == 0 && try_lock())
+        return;
+
+      if (++spins < Spin_limit)
+        spin_pause();
+      else
+        {
+          // Yielding does not block this waiter. A fixed-priority scheduler may
+          // therefore select it again ahead of a lower-priority lock owner.
+          l4_thread_yield();
+          spins = 0;
+        }
+    }
+}
+
+void Structural_lock::unlock() noexcept
+{
+  __atomic_store_n(&_status, 0, __ATOMIC_RELEASE);
+}
 
 Rw_lock::Rw_lock()
 {
