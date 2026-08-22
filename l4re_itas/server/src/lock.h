@@ -64,6 +64,86 @@ public:
 };
 
 /**
+ * Content lock specialized for a structurally protected region node.
+ *
+ * This is deliberately not a general-purpose reader-writer lock. A reader is
+ * admitted only while the caller holds the node's structural lock and has
+ * observed the node in the live state. A writer first changes the node from
+ * live to a transitional state while holding that same structural lock. It
+ * releases the structural lock before claiming this lock and waiting.
+ * Consequently, no new readers and no second writer can arrive while the
+ * writer drains the readers admitted while the node was live.
+ *
+ * A writer either owns a still-private node or first makes a linked node
+ * transitional under its structural lock. Its waiter borrows a semaphore
+ * owned by the calling thread. The waiter may therefore live on that thread's
+ * stack while the lock stores its address. The lock itself allocates no kernel
+ * object. The semaphore must not be used by another simultaneous wait and must
+ * remain valid through the complete write acquisition.
+ */
+class Region_content_lock
+{
+public:
+  class Writer_waiter
+  {
+    friend class Region_content_lock;
+
+    L4::Cap<L4::Semaphore> _semaphore;
+    Region_content_lock *_lock = nullptr;
+
+  public:
+    explicit Writer_waiter(L4::Cap<L4::Semaphore> semaphore) noexcept
+    : _semaphore(semaphore)
+    {}
+
+    ~Writer_waiter() noexcept;
+
+    Writer_waiter(Writer_waiter const &) = delete;
+    Writer_waiter(Writer_waiter &&) = delete;
+    Writer_waiter &operator=(Writer_waiter const &) = delete;
+    Writer_waiter &operator=(Writer_waiter &&) = delete;
+  };
+
+  Region_content_lock() noexcept = default;
+
+  Region_content_lock(Region_content_lock const &) = delete;
+  Region_content_lock &operator=(Region_content_lock const &) = delete;
+
+  /**
+   * Try to admit a reader.
+   *
+   * The current structurally protected lifecycle guarantees success after a
+   * caller observes a live node. The failure result is retained for a future
+   * optimistic traversal: if a writer becomes visible between observing the
+   * lifecycle and incrementing the reader count, the caller can restart
+   * instead of waiting behind it.
+   */
+  bool lock_read() noexcept;
+  void unlock_read() noexcept;
+
+  /**
+   * Claim the sole writer slot and wait for existing readers to leave.
+   *
+   * The caller must own a still-private node or own a linked node's lifecycle
+   * by changing its state under the structural lock. It must release that lock
+   * before calling this potentially sleeping operation. That ownership makes a
+   * second writer impossible. False defensively reports that the writer slot
+   * was nevertheless occupied; it must be handled as a violated lifecycle
+   * invariant. On success, `waiter` owns the write lock until destruction or an
+   * explicit unlock_write().
+   */
+  bool lock_write(Writer_waiter &waiter) noexcept;
+  void unlock_write(Writer_waiter &waiter) noexcept;
+
+private:
+  static constexpr unsigned Writer_waiting = 1U << 31;
+  static constexpr unsigned Reader_mask = ~Writer_waiting;
+
+  Writer_waiter *_writer = nullptr;
+  unsigned _status = 0;
+};
+
+/**
  * A reader-writer lock.
  *
  * The implementation relies just on kernel primitives. We cannot use pthread

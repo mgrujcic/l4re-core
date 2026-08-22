@@ -6,6 +6,7 @@
  */
 #include <l4/re/env>
 #include <l4/re/error_helper>
+#include <l4/sys/assert.h>
 #include <l4/sys/debugger.h>
 #include <l4/sys/thread.h>
 
@@ -65,6 +66,105 @@ void Structural_lock::unlock() noexcept
   __atomic_store_n(&_status, 0, __ATOMIC_RELEASE);
 }
 
+Region_content_lock::Writer_waiter::~Writer_waiter() noexcept
+{
+  if (_lock)
+    _lock->unlock_write(*this);
+}
+
+bool Region_content_lock::lock_read() noexcept
+{
+  unsigned status = __atomic_load_n(&_status, __ATOMIC_RELAXED);
+  for (;;)
+    {
+      if ((status & Writer_waiting) || (status & Reader_mask) == Reader_mask)
+        return false;
+
+      unsigned new_status = status + 1;
+      if (__atomic_compare_exchange_n(&_status, &status, new_status, true,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return true;
+    }
+}
+
+void Region_content_lock::unlock_read() noexcept
+{
+  // Release the protected accesses and acquire a waiting writer's publication
+  // before the final reader retrieves its waiter.
+  unsigned status = __atomic_fetch_sub(&_status, 1, __ATOMIC_ACQ_REL);
+  l4_assert(status & Reader_mask);
+
+  // If this was the final reader, the resulting status contains only the
+  // writer flag. The writer cannot reclaim its stack waiter until we wake it,
+  // so it is safe to retrieve the semaphore after publishing the decrement.
+  if (status == (Writer_waiting | 1))
+    {
+      Writer_waiter *writer = __atomic_load_n(&_writer, __ATOMIC_ACQUIRE);
+      l4_assert(writer);
+
+      // The writer may reclaim its stack waiter as soon as it is awakened.
+      L4::Cap<L4::Semaphore> semaphore = writer->_semaphore;
+      // A failed wake would otherwise leave the writer blocked indefinitely.
+      L4Re::chkipc(semaphore->up(),
+                   "Region_content_lock: wake writer");
+    }
+}
+
+bool Region_content_lock::lock_write(Writer_waiter &waiter) noexcept
+{
+  l4_assert(!waiter._lock);
+  if (!waiter._semaphore.is_valid())
+    return false;
+
+  // The caller has already made the node transitional under its structural
+  // lock, which prevents a second writer from reaching this point. Keep the CAS
+  // nevertheless so future callers cannot overwrite the stack waiter owned by
+  // an already active transaction.
+  Writer_waiter *expected = nullptr;
+  if (!__atomic_compare_exchange_n(&_writer, &expected, &waiter, false,
+                                   __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    return false;
+
+  // Publish the waiter before announcing it to the last departing reader. The
+  // atomic transition also determines whether any admitted readers remain.
+  unsigned status = __atomic_fetch_or(&_status, Writer_waiting,
+                                      __ATOMIC_ACQ_REL);
+  l4_assert(!(status & Writer_waiting));
+  waiter._lock = this;
+
+  if (status & Reader_mask)
+    {
+      // An up() racing ahead of down() is retained by the semaphore, avoiding a
+      // lost wakeup between announcing the writer and going to sleep. Fail
+      // rather than continuing without having drained the readers.
+      L4Re::chksys(waiter._semaphore->down(),
+                   "Region_content_lock: wait for readers");
+
+      // Pair with the last reader's release instead of relying on the
+      // semaphore operation as a C++ memory-ordering primitive.
+      unsigned drained = __atomic_load_n(&_status, __ATOMIC_ACQUIRE);
+      l4_assert(!(drained & Reader_mask));
+    }
+
+  return true;
+}
+
+void Region_content_lock::unlock_write(Writer_waiter &waiter) noexcept
+{
+  l4_assert(waiter._lock == this);
+
+  unsigned status = __atomic_fetch_and(&_status, ~Writer_waiting,
+                                       __ATOMIC_RELEASE);
+  l4_assert(status & Writer_waiting);
+  l4_assert(!(status & Reader_mask));
+
+  Writer_waiter *expected = &waiter;
+  bool removed = __atomic_compare_exchange_n(&_writer, &expected, nullptr,
+                                              false, __ATOMIC_RELEASE,
+                                              __ATOMIC_RELAXED);
+  l4_assert(removed);
+  waiter._lock = nullptr;
+}
 Rw_lock::Rw_lock()
 {
   _rd_sem = L4Re::make_unique_cap<L4::Semaphore>(Global::cap_alloc);

@@ -7,6 +7,7 @@
 
 #include <l4/cxx/avl_map>
 #include <l4/cxx/std_alloc>
+#include <l4/re/error_helper>
 #include <l4/re/util/region_mapping_rescue>
 #include <l4/re/util/region_mapping_types>
 #include <l4/sys/assert.h>
@@ -14,6 +15,7 @@
 #include <l4/sys/err.h>
 #include <l4/sys/types.h>
 
+#include "globals.h"
 #include "lock.h"
 
 /**
@@ -41,11 +43,10 @@
  *
  * TODO: If replacing-node retries become significant, consider a lightweight
  * or reusable transaction-owned node that reserves only the detached interval
- * while the retained node is republished before the slow unmap. An ordinary
- * stack Region_node is unsuitable because constructing its locks allocates
- * semaphore objects. Any temporary node must also be unlinked and drained
- * before the transaction returns. Add retry counters before revisiting this
- * extra structural work.
+ * while the retained node is republished before the slow unmap. Region-node
+ * locks no longer allocate kernel objects, but any temporary node must still
+ * be unlinked and drained before its storage can be reclaimed. Add retry
+ * counters before revisiting this extra structural work.
  *
  * Structural locks retained for an update are acquired from the list head
  * towards increasing region addresses. Lock coupling never releases an
@@ -116,7 +117,7 @@ class Skip_list_region_map
      * while the node was live, while the transitional state prevents new
      * handoffs.
      */
-    mutable Rw_lock content_lock;
+    mutable Region_content_lock content_lock;
     Hdlr handler;
 
     Region_node(L4Re::Util::Region const &range, unsigned char height,
@@ -429,7 +430,7 @@ class Skip_list_region_map
 
   class Content_read_guard
   {
-    Rw_lock *_lock = nullptr;
+    Region_content_lock *_lock = nullptr;
 
   public:
     Content_read_guard() noexcept = default;
@@ -443,33 +444,13 @@ class Skip_list_region_map
     Content_read_guard(Content_read_guard const &) = delete;
     Content_read_guard &operator=(Content_read_guard const &) = delete;
 
-    void lock(Rw_lock &lock) noexcept
+    bool lock(Region_content_lock &lock) noexcept
     {
-      lock.lock_read();
+      if (!lock.lock_read())
+        return false;
+
       _lock = &lock;
-    }
-  };
-
-  class Content_write_guard
-  {
-    Rw_lock *_lock = nullptr;
-
-  public:
-    Content_write_guard() noexcept = default;
-
-    ~Content_write_guard() noexcept
-    {
-      if (_lock)
-        _lock->unlock_write();
-    }
-
-    Content_write_guard(Content_write_guard const &) = delete;
-    Content_write_guard &operator=(Content_write_guard const &) = delete;
-
-    void lock(Rw_lock &lock) noexcept
-    {
-      lock.lock_write();
-      _lock = &lock;
+      return true;
     }
   };
 
@@ -484,13 +465,16 @@ class Skip_list_region_map
     L4Re::Util::Region _range;
     Region_node const *_node = nullptr;
 
-    void lock(Region_node const *node) noexcept
+    bool lock(Region_node const *node) noexcept
     {
-      _content_guard.lock(node->content_lock);
+      if (!_content_guard.lock(node->content_lock))
+        return false;
+
       // The caller still holds the node's structural lock, so this snapshot
       // belongs to the handler protected by _content_guard.
       _range = node->range;
       _node = node;
+      return true;
     }
 
   public:
@@ -508,17 +492,22 @@ class Skip_list_region_map
   {
     friend class Skip_list_region_map;
 
-    Content_write_guard _content_guard;
+    Region_content_lock::Writer_waiter _waiter;
     Region_node *_node = nullptr;
 
     void lock(Region_node *node) noexcept
     {
-      _content_guard.lock(node->content_lock);
+      if (!node->content_lock.lock_write(_waiter))
+        L4Re::chksys(-L4_EBUSY,
+                     "Region content write-lock invariant violated");
+
       _node = node;
     }
 
   public:
-    Locked_region_write() noexcept = default;
+    Locked_region_write() noexcept
+    : _waiter(Global::current_thread_wait_semaphore())
+    {}
 
     Hdlr &handler() noexcept
     { return _node->handler; }
@@ -1519,7 +1508,19 @@ private:
                 {
                   if (next->state == Region_state::Live)
                     {
-                      locked.lock(next);
+                      if (!locked.lock(next))
+                        {
+                          // Structural locking currently makes this
+                          // impossible: a writer cannot make itself visible
+                          // after Live was observed and before this handoff.
+                          // Keep the retry path for a future optimistic
+                          // traversal, where those events may legitimately
+                          // race.
+                          current->lock.unlock();
+                          next->links.lock.unlock();
+                          retry = true;
+                          break;
+                        }
 
                       current->lock.unlock();
                       next->links.lock.unlock();
