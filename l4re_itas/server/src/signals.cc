@@ -14,6 +14,7 @@
 
 #include <l4/re/dbg_events>
 #include <l4/re/error_helper>
+#include <l4/sys/assert.h>
 
 #include "dispatcher.h"
 #include "globals.h"
@@ -189,8 +190,11 @@ Thread_signal_handler::Thread_signal_handler(Signal_manager *mgr,
                                              L4::Cap<L4::Thread> thread_cap,
                                              l4_utcb_t *thread_utcb,
                                              l4_pf_trampoline_t *tramp,
+                                             L4Re::Unique_cap<L4::Semaphore>
+                                               &&wait_semaphore,
                                              Thread_signal_handler *parent)
-: _mgr(mgr), _thread(thread_cap), _utcb(thread_utcb), _tramp(tramp)
+: _mgr(mgr), _thread(thread_cap), _utcb(thread_utcb),
+  _wait_entry(thread_utcb, cxx::move(wait_semaphore)), _tramp(tramp)
 {
   if (parent)
     // POSIX requires that newly created threads inherit the signal mask from
@@ -782,13 +786,30 @@ Signal_manager::register_thread(L4::Cap<L4::Thread> thread_cap,
   if (node)
     return node->second;
 
+  // Thread_signal_handler is also ITAS's per-thread lifetime object. Keep the
+  // wait semaphore with it rather than introducing separate ownership.
+  auto wait_semaphore
+    = L4Re::make_unique_cap<L4::Semaphore>(Global::cap_alloc);
+  if (!wait_semaphore.is_valid()
+      || l4_error(L4Re::Env::env()->factory()->create(wait_semaphore.get())) < 0)
+    return nullptr;
+
   auto hdl = cxx::make_unique<Thread_signal_handler>(this, thread_cap,
-                                                     thread_utcb, tramp, parent);
+                                                     thread_utcb, tramp,
+                                                     cxx::move(wait_semaphore),
+                                                     parent);
   if (!dispatcher.register_obj(hdl.get()))
     return nullptr;
 
   if (_threads.insert(thread_cap.cap(), hdl.get()).second != 0)
     {
+      dispatcher.unregister_obj(hdl.get());
+      return nullptr;
+    }
+
+  if (Global::thread_wait_registry->insert(hdl->_wait_entry) < 0)
+    {
+      _threads.remove(thread_cap.cap());
       dispatcher.unregister_obj(hdl.get());
       return nullptr;
     }
@@ -802,6 +823,14 @@ Signal_manager::unregister_thread(L4::Cap<L4::Thread> thread_cap)
   auto node = _threads.find_node(thread_cap.cap());
   if (!node)
     return -L4_EINVAL;
+
+  Thread_wait_registry::Entry *wait_entry;
+  l4_ret_t ret
+    = Global::thread_wait_registry->remove(node->second->_utcb, wait_entry);
+  if (ret < 0)
+    return ret;
+
+  l4_assert(wait_entry == &node->second->_wait_entry);
 
   tramp_alloc.free(node->second->tramp());
   dispatcher.unregister_obj(node->second);

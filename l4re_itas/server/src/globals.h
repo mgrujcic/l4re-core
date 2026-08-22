@@ -15,15 +15,15 @@
 #include <l4/re/util/counting_cap_alloc>
 #include <l4/cxx/static_container>
 #include <l4/re/util/debug>
+#include <l4/sys/semaphore>
 
 class Region_map_svr;
+class Thread_wait_registry;
 
 namespace Global
 {
   enum
   {
-    // Skip-list nodes currently use semaphore-backed structural and content
-    // locks, so region-map stress tests need substantially more cap slots.
     Max_local_rm_caps = 16384,
     Local_task_cap    = 0,
   };
@@ -36,6 +36,11 @@ namespace Global
   extern L4::Cap<L4Re::Mem_alloc> allocator;
   extern cxx::Static_container<Region_map_svr> local_rm;
   extern cxx::Static_container<Cap_alloc> cap_alloc;
+  extern cxx::Static_container<Thread_wait_registry> thread_wait_registry;
+
+  /** Return the stable wait semaphore registered for the calling thread. */
+  L4::Cap<L4::Semaphore> current_thread_wait_semaphore() noexcept;
+
   extern char const *const *argv;
   extern char const *const *envp;
   extern int argc;

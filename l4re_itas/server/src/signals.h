@@ -14,12 +14,14 @@
 #include <l4/cxx/ipc_timeout_queue>
 #include <l4/cxx/unique_ptr>
 #include <l4/re/itas>
+#include <l4/re/unique_cap>
 #include <l4/sys/cxx/ipc_epiface>
 #include <l4/sys/exception>
 #include <l4/sys/thread>
 #include <l4/sys/types.h>
 
 #include "sig_arch.h"
+#include "thread_wait_registry.h"
 
 class Signal_manager;
 
@@ -181,6 +183,7 @@ public:
                         L4::Cap<L4::Thread> thread_cap,
                         l4_utcb_t *thread_utcb,
                         l4_pf_trampoline_t *tramp,
+                        L4Re::Unique_cap<L4::Semaphore> &&wait_semaphore,
                         Thread_signal_handler *parent);
 
   l4_ret_t op_page_fault(L4::Pager::Rights rights, l4_umword_t addr, l4_umword_t pc,
@@ -214,6 +217,8 @@ public:
   { return _tramp; }
 
 private:
+  friend class Signal_manager;
+
   void return_from_signal(l4_exc_regs_t &regs);
   l4_ret_t deliver_pending_signals(l4_exc_regs_t &regs);
   l4_ret_t ensure_stack_writable(l4_umword_t pc, l4_addr_t top, l4_addr_t bottom);
@@ -242,6 +247,9 @@ private:
   Signal_manager *_mgr;
   L4::Cap<L4::Thread> _thread;
   l4_utcb_t *_utcb;
+  // This handler is ITAS's lifetime owner for registered application threads,
+  // so its registry entry owns their region-map writer wait semaphore.
+  Thread_wait_registry::Entry _wait_entry;
   Sig_set _sig_block;
   Pending_signal_list _pending;
   struct sigaltstack _altstack;
