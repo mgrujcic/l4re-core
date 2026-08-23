@@ -84,19 +84,44 @@ class Skip_list_region_map
   };
 
   struct Region_node;
+  struct List_head;
+  template<unsigned Capacity> struct Region_node_storage;
 
-  // TODO: Consider cache-line-rounded node classes with height-sized link
-  // storage to reduce tower memory without requiring a second allocation.
+  /** Structural lock and access to an inline, capacity-sized link tower. */
   struct Forward_links
   {
     /// Protects links, and the containing node's range and lifecycle state.
     mutable Structural_lock lock;
-    Region_node *next[Max_height] = {};
+
+  private:
+    friend struct List_head;
+    template<unsigned Capacity> friend struct Region_node_storage;
+
+    Region_node **_tower;
+
+    void initialize(Region_node **tower) noexcept
+    {
+      l4_assert(!_tower);
+      _tower = tower;
+    }
+
+  public:
+    Forward_links() noexcept : _tower(nullptr) {}
+
+    Region_node *&at(unsigned level) noexcept
+    { return _tower[level]; }
+
+    Region_node *at(unsigned level) const noexcept
+    { return _tower[level]; }
   };
 
   struct List_head
   {
+    Region_node *next[Max_height] = {};
     Forward_links links;
+
+    List_head() noexcept
+    { links.initialize(next); }
   };
 
   struct Region_node
@@ -105,7 +130,6 @@ class Skip_list_region_map
     unsigned char height;
     Region_state state;
     Forward_links links;
-
     /**
      * Protects handler access independently of structural traversal.
      *
@@ -125,6 +149,51 @@ class Skip_list_region_map
     : range(range), height(height), state(Region_state::Adding),
       handler(handler)
     {}
+  };
+
+  /** One-allocation node storage with a compile-time tower capacity. */
+  template<unsigned Capacity>
+  struct Region_node_storage : Region_node
+  {
+    static_assert(Capacity > 0 && Capacity <= Max_height,
+                  "Invalid skip-list node capacity");
+
+    Region_node *next[Capacity] = {};
+
+    Region_node_storage(L4Re::Util::Region const &range,
+                        unsigned char height, Hdlr const &handler) noexcept
+    : Region_node(range, height, handler)
+    {
+      l4_assert(height <= Capacity);
+      this->links.initialize(next);
+    }
+  };
+
+  /** Allocation and object-lifetime operations for one tower size class. */
+  template<unsigned Capacity>
+  struct Region_node_size_class
+  {
+    using Storage = Region_node_storage<Capacity>;
+
+    Alloc<Storage> allocator;
+
+    Region_node *allocate(L4Re::Util::Region const &range,
+                          unsigned char height,
+                          Hdlr const &handler) noexcept
+    {
+      Storage *storage = allocator.alloc();
+      if (!storage)
+        return nullptr;
+
+      return new (storage, cxx::Nothrow()) Storage(range, height, handler);
+    }
+
+    void destroy(Region_node *node) noexcept
+    {
+      Storage *storage = static_cast<Storage *>(node);
+      storage->~Storage();
+      allocator.free(storage);
+    }
   };
 
   using Area_tree = cxx::Avl_map<L4Re::Util::Region, Area_info,
@@ -333,14 +402,30 @@ class Skip_list_region_map
     { return Write_access(_lock, _tree); }
   };
 
-  using Region_allocator = Alloc<Region_node>;
-
   Area_index _areas;
   // Rescue-jump access is externally serialized and independent of both
   // region-map indices.
   L4Re::Util::Rescue_map<Alloc> _rescue_map;
   List_head _region_head;
-  Region_allocator _region_alloc;
+
+  // Ordered region-node tower size classes. The final class covers every
+  // valid skip-list height.
+#define L4RE_ITAS_REGION_NODE_SIZE_CLASSES(X) \
+  X(1)                                        \
+  X(2)                                        \
+  X(4)                                        \
+  X(6)                                        \
+  X(10)                                       \
+  X(Max_height)
+
+#define L4RE_ITAS_DECLARE_REGION_NODE_SIZE_CLASS(Capacity) \
+  Region_node_size_class<Capacity> _region_nodes_##Capacity;
+
+  L4RE_ITAS_REGION_NODE_SIZE_CLASSES(
+    L4RE_ITAS_DECLARE_REGION_NODE_SIZE_CLASS)
+
+#undef L4RE_ITAS_DECLARE_REGION_NODE_SIZE_CLASS
+
   // Soft next-fit hint for ordinary searches that start at min_addr().
   // Explicit address hints and searches inside areas do not modify it.
   l4_addr_t _search_hint;
@@ -392,31 +477,38 @@ class Skip_list_region_map
    *
    * A failed search-hint claim or structural insertion leaves the node private
    * and its forward links empty, so the search path may retarget the same
-   * allocation to another candidate. A node must never be retargeted after it
-   * has been published.
+   * allocation to another candidate. Its allocation-time height remains
+   * unchanged because it determines the node's storage class. A node must never
+   * be retargeted after it has been published.
    */
   static void
   retarget_region_node(Region_node *node,
                        L4Re::Util::Region const &range) noexcept
   {
     l4_assert(node && node->state == Region_state::Adding);
-    for (unsigned level = 0; level < Max_height; ++level)
-      l4_assert(!node->links.next[level]);
+    for (unsigned level = 0; level < node->height; ++level)
+      l4_assert(!node->links.at(level));
 
     node->range = range;
-    node->height = height_for(range.start());
   }
 
   Region_node *
   make_region_node(L4Re::Util::Region const &range,
                    Hdlr const &handler) noexcept
   {
-    Region_node *node = _region_alloc.alloc();
-    if (!node)
-      return nullptr;
+    unsigned char height = height_for(range.start());
 
-    return new (node, cxx::Nothrow())
-      Region_node(range, height_for(range.start()), handler);
+#define L4RE_ITAS_TRY_ALLOCATE_REGION_NODE(Capacity)                    \
+  if (height <= Capacity)                                              \
+    return _region_nodes_##Capacity.allocate(range, height, handler);
+
+    L4RE_ITAS_REGION_NODE_SIZE_CLASSES(
+      L4RE_ITAS_TRY_ALLOCATE_REGION_NODE)
+
+#undef L4RE_ITAS_TRY_ALLOCATE_REGION_NODE
+
+    l4_assert(false);
+    return nullptr;
   }
 
   void free_region_node(Region_node *node) noexcept
@@ -424,9 +516,23 @@ class Skip_list_region_map
     if (!node)
       return;
 
-    node->~Region_node();
-    _region_alloc.free(node);
+    // Height is immutable and therefore selects the allocation's size class.
+#define L4RE_ITAS_TRY_DESTROY_REGION_NODE(Capacity) \
+  if (node->height <= Capacity)                    \
+    {                                              \
+      _region_nodes_##Capacity.destroy(node);      \
+      return;                                      \
+    }
+
+    L4RE_ITAS_REGION_NODE_SIZE_CLASSES(
+      L4RE_ITAS_TRY_DESTROY_REGION_NODE)
+
+#undef L4RE_ITAS_TRY_DESTROY_REGION_NODE
+
+    l4_assert(false);
   }
+
+#undef L4RE_ITAS_REGION_NODE_SIZE_CLASSES
 
   class Content_read_guard
   {
@@ -607,7 +713,7 @@ class Skip_list_region_map
       {
         for (;;)
           {
-            Region_node *next = current->next[level];
+            Region_node *next = current->at(level);
             if (!next)
               break;
 
@@ -673,7 +779,7 @@ class Skip_list_region_map
       {
         for (;;)
           {
-            Region_node *next = current->next[level];
+            Region_node *next = current->at(level);
             // There is no node to inspect at this level. Keep current locked
             // as the traversal anchor and continue from it one level lower.
             if (!next)
@@ -754,7 +860,7 @@ class Skip_list_region_map
       }
 
     l4_assert(position.predecessors[0]);
-    l4_assert(position.predecessors[0]->next[0] == candidate);
+    l4_assert(position.predecessors[0]->at(0) == candidate);
     return candidate;
   }
 
@@ -771,7 +877,7 @@ class Skip_list_region_map
     Locked_predecessors position;
     lock_predecessors(range, 1, position);
 
-    Region_node *next = position.predecessors[0]->next[0];
+    Region_node *next = position.predecessors[0]->at(0);
     if (!next)
       return false;
 
@@ -806,7 +912,7 @@ class Skip_list_region_map
 
       for (;;)
         {
-          Region_node const *next = _anchor->next[0];
+          Region_node const *next = _anchor->at(0);
           if (!next)
             return;
 
@@ -839,7 +945,7 @@ class Skip_list_region_map
       for (unsigned level = Max_height - 1; level > 0; --level)
         for (;;)
           {
-            Region_node const *next = _anchor->next[level];
+            Region_node const *next = _anchor->at(level);
             if (!next)
               break;
 
@@ -1170,14 +1276,14 @@ class Skip_list_region_map
                  Locked_region_write &locked) noexcept
   {
     for (unsigned level = 0; level < node->height; ++level)
-      node->links.next[level] = position.predecessors[level]->next[level];
+      node->links.at(level) = position.predecessors[level]->at(level);
 
     // Establish the content-lock handoff before making the node reachable.
     // The lock cannot contend while the new node is still private.
     locked.lock(node);
 
     for (unsigned level = 0; level < node->height; ++level)
-      position.predecessors[level]->next[level] = node;
+      position.predecessors[level]->at(level) = node;
   }
 
   /**
@@ -1216,7 +1322,7 @@ class Skip_list_region_map
             l4_assert(predecessor);
           }
 
-        suffix->links.next[level] = predecessor->next[level];
+        suffix->links.at(level) = predecessor->at(level);
       }
 
     node->range = prefix;
@@ -1227,7 +1333,7 @@ class Skip_list_region_map
         Forward_links *predecessor = level < node->height
                                      ? &node->links
                                      : position.predecessors[level];
-        predecessor->next[level] = suffix;
+        predecessor->at(level) = suffix;
       }
 
     node->state = Region_state::Live;
@@ -1258,7 +1364,7 @@ class Skip_list_region_map
     // it at its future position in the structural lock order.
     Structural_lock_guard node_guard(node->links.lock);
 
-    Region_node *successor = position.predecessors[0]->next[0];
+    Region_node *successor = position.predecessors[0]->at(0);
     if (!successor)
       {
         publish_region(node, position, locked);
@@ -1299,11 +1405,11 @@ class Skip_list_region_map
 
       l4_assert(node->state == Region_state::Adding);
       for (unsigned level = 0; level < node->height; ++level)
-        l4_assert(position.predecessors[level]->next[level] == node);
+        l4_assert(position.predecessors[level]->at(level) == node);
 
       for (unsigned level = 0; level < node->height; ++level)
-        position.predecessors[level]->next[level]
-          = node->links.next[level];
+        position.predecessors[level]->at(level)
+          = node->links.at(level);
     }
 
     free_region_node(node);
@@ -1491,7 +1597,7 @@ private:
         for (unsigned level = Max_height; !retry && level-- > 0;)
           for (;;)
             {
-              Region_node const *next = current->next[level];
+              Region_node const *next = current->at(level);
               if (!next)
                 break;
 
@@ -1656,7 +1762,7 @@ private:
 
         height = node->height;
         for (unsigned level = 0; level < height; ++level)
-          l4_assert(position.predecessors[level]->next[level] == node);
+          l4_assert(position.predecessors[level]->at(level) == node);
 
         // Both states keep the original range linked and reserved. Deleting
         // is invisible to readers, whereas Replacing makes them retry until
@@ -1756,13 +1862,13 @@ private:
               l4_assert(node->state == Region_state::Deleting);
 
               for (unsigned level = 0; level < height; ++level)
-                l4_assert(position.predecessors[level]->next[level] == node);
+                l4_assert(position.predecessors[level]->at(level) == node);
 
               for (unsigned level = 0; level < height; ++level)
-                position.predecessors[level]->next[level]
-                  = node->links.next[level];
+                position.predecessors[level]->at(level)
+                  = node->links.at(level);
 
-              next = position.predecessors[0]->next[0];
+              next = position.predecessors[0]->at(0);
             }
           else
             {
@@ -1773,7 +1879,7 @@ private:
               // tower does not need to be rebuilt.
               node->range = remaining;
               node->state = Region_state::Live;
-              next = node->links.next[0];
+              next = node->links.at(0);
             }
 
           // The updated node was the first overlap and no longer intersects
@@ -1809,7 +1915,7 @@ private:
                   break;
                 }
 
-              Region_node *successor = next->links.next[0];
+              Region_node *successor = next->links.at(0);
               if (successor)
                 successor->links.lock.lock();
 
