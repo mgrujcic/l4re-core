@@ -158,8 +158,13 @@ L4Re_app_model::local_attach_ds(Const_dataspace ds, unsigned long size,
   l4_addr_t in_pg_offset = offset - pg_offset;
   unsigned long pg_size = l4_round_page(size + in_pg_offset);
   l4_addr_t vaddr = 0;
+  // The future application thread executes this ITAS loader before jumping to
+  // the application entry point. Faults from ITAS code are routed to the
+  // upstream RM, but this temporary mapping exists only in the local RM. Map
+  // it eagerly before the loader accesses it.
   L4Re::chksys(_rm->attach(&vaddr, pg_size,
-                           L4Re::Rm::F::Search_addr | L4Re::Rm::F::R,
+                           L4Re::Rm::F::Search_addr | L4Re::Rm::F::R
+                             | L4Re::Rm::F::Eager_map,
                            ds, pg_offset, L4_PAGESHIFT,
                            L4::Cap<L4::Task>::Invalid,
                            "[local-ds]", pg_offset),
@@ -192,7 +197,8 @@ L4Re_app_model::alloc_app_stack()
 
   L4Re::chksys(Global::allocator->alloc(_stack.stack_size(), stack));
 
-  L4Re::Rm::Flags flags(L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW);
+  L4Re::Rm::Flags flags(L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW
+                        | L4Re::Rm::F::Stack);
   if (Global::l4re_aux->ldr_flags & L4RE_AUX_LDR_FLAG_EAGER_MAP)
     flags |= L4Re::Rm::F::Eager_map;
 
@@ -259,9 +265,9 @@ L4Re::Env *
 L4Re_app_model::add_env()
 {
   // Copy the ITAS environment for the application binary. In particular,
-  // L4Re::Env::env()->rm() must keep on pointing to the moe region manager for
-  // us. Otherwise, any future attachments of dataspaces in
-  // umalloc_area_create() would deadlock.
+  // L4Re::Env::env()->rm() must keep pointing to the upstream region manager.
+  // Otherwise, future dataspace attachments in umalloc_area_create() would
+  // deadlock.
   L4Re::Env e = *L4Re::Env::env();
 
   e.rm(__loader_entry.rm);
@@ -323,7 +329,8 @@ bool Loader::start(L4::Cap<L4Re::Dataspace> bin, l4re_aux_t *aux)
 #endif
   __loader_stack_p
     = Global::local_rm->attach(vma_start, Loader_stack_size, __loader_stack,
-                               L4Re::Rm::F::RW | L4Re::Rm::F::Search_addr,
+                               L4Re::Rm::F::RW | L4Re::Rm::F::Stack
+                               | L4Re::Rm::F::Search_addr,
                                L4_PAGESHIFT,
                                "[loader-stack]", strlen("[loader-stack]"));
 

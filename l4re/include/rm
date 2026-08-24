@@ -158,6 +158,8 @@ public:
       /// dataspace. Instead, the region manager provides anonymous memory for
       /// the region.
       Anonymous   = 0x2000,
+      /// Region is used as an execution stack.
+      Stack       = 0x4000,
 
 
       /// Mask of all Rm cache bits

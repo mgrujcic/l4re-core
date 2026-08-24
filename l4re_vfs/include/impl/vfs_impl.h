@@ -540,6 +540,9 @@ Vfs::mmap2(void *start, size_t len, int prot, int flags, int fd, off_t page4k_of
   if (flags & MAP_PRIVATE)
     rm_flags |= L4Re::Rm::F::Private;
 
+  if (flags & MAP_STACK)
+    rm_flags |= L4Re::Rm::F::Stack;
+
   if (flags & MAP_ANONYMOUS)
     {
       rm_flags |= L4Re::Rm::F::Anonymous;

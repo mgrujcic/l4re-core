@@ -102,7 +102,7 @@ Region_handler::init(Region_map *rm, unsigned long size) noexcept
 #ifdef CONFIG_MMU
   // On MMU systems, only private, DS backed mappings require a shadow
   // anonymous DS. Shared regions are mapped directly and anonymous regions are
-  // completely handled by the moe region manager.
+  // completely handled by the upstream region manager.
   if ((_flags & (Rm::F::Private | Rm::F::Anonymous)) != Rm::F::Private)
     return 0;
 
@@ -323,7 +323,7 @@ void
 Region_handler::free(l4_addr_t start, unsigned long size) const noexcept
 {
 #ifdef CONFIG_MMU
-  // Anonymous mappings are completely handled by the moe region manager.
+  // Anonymous mappings are completely handled by the upstream region manager.
   if (_flags & Rm::F::Anonymous)
     return;
 
@@ -364,24 +364,25 @@ Region_handler::map_info(l4_addr_t *start_addr, l4_addr_t *end_addr) const noexc
 bool
 Region_handler::attached(l4_addr_t beg, l4_addr_t end) noexcept
 {
-  // Stack regions must be attached with the moe region manager. The page fault
-  // trampoline is executing on the stack and thus must be pagable via
+  // Stack regions must be attached with the upstream region manager. The page
+  // fault trampoline is executing on the stack and thus must be pagable via
   // page fault IPC!
-  //
-  // Unfortunately, we don't have the information here if the dataspace is used
-  // as stack memory. To be on the safe side, attach all shared mapping regions
-  // that are backed by a real dataspace. Anonymous mappings (regardless if
-  // shared or private) are always provided by the moe region manager and
-  // attached there.
 
   // Reserved or kernel regions are not paged at all.
   if (_flags & (Rm::F::Kernel | Rm::F::Reserved))
     return true;
 
-  // Is this region is just a sentinel for a replicated region of the moe
+  // Is this region just a sentinel for a replicated region of the upstream
   // region manger when we started? See insert_regions() in main.cpp.
   if (_flags & Rm::F::Pager)
      return true;
+
+  // Anonymous mappings are paged through the upstream region manager and must
+  // still be attached there. Other mappings only need to be visible to the
+  // upstream RM when they may be used as the stack executing the page-fault
+  // trampoline.
+  if (!(_flags & (Rm::F::Anonymous | Rm::F::Stack)))
+    return true;
 
   if (_attached)
     return true;
@@ -389,7 +390,7 @@ Region_handler::attached(l4_addr_t beg, l4_addr_t end) noexcept
   auto moe_rm = L4Re::Env::env()->rm();
   l4_ret_t res;
 
-  // The moe region manager call must not map eagerly because it's a decision
+  // The upstream RM call must not map eagerly because it is a decision
   // by our caller. This is important on no-MMU systems because it defaults to
   // eager mapping.
   Rm::F::Flags flags = _flags;
@@ -398,13 +399,13 @@ Region_handler::attached(l4_addr_t beg, l4_addr_t end) noexcept
   if (_anon_mem)
     {
 #ifdef CONFIG_MMU
-      // If ITAS is doing CoW (private mapping of a dataspace), the moe region
-      // manager is not involved at all.
-      return true;
+      // The upstream RM cannot page ITAS's private CoW shadow while the
+      // trampoline is executing on it, so such a mapping cannot be a stack.
+      return false;
 #else
       // ITAS has allocated an anonymous dataspace. Attach the relevant part
-      // but hide Anonymous and Private flags because moe would replicate our
-      // work and fail.
+      // but hide Anonymous and Private flags because the upstream RM would
+      // replicate our work and fail.
       res = moe_rm->attach(&beg, end - beg + 1,
                            flags & ~(Rm::F::Anonymous | Rm::F::Private),
                            L4::Ipc::make_cap_rw(_anon_mem.get()), _anon_offs);
@@ -416,20 +417,12 @@ Region_handler::attached(l4_addr_t beg, l4_addr_t end) noexcept
 
   if (res < 0)
     {
-      // If this was not a moe dataspace, we'll get an L4_ENOENT error. This is
-      // fine because such a dataspace is not usable as stack space.
-      //
-      // Any other error is more serious, though. This means that there is an
-      // unexpected inconsistency between the actual remote region map and our
-      // model of it. Something running in the l4re_itas must have attached a
-      // memory region there, which is a bug, and must be fixed.
-      if (res != -L4_ENOENT)
-        {
-          Err(Err::Fatal)
-            .printf("%s: Could not attach DS [0x%lx..0x%lx] to remote region map (%d).\n",
-                    Global::l4re_aux->binary, beg, end, res);
-          return false;
-        }
+      // Every mapping reaching this point either needs backing from the
+      // upstream RM or is an explicit stack that it must be able to page.
+      Err(Err::Fatal)
+        .printf("%s: Could not attach DS [0x%lx..0x%lx] to remote region map (%d).\n",
+                Global::l4re_aux->binary, beg, end, res);
+      return false;
     }
   else
     _attached = true;
@@ -582,6 +575,12 @@ Region_map_svr::is_itas_pc(l4_addr_t pc) noexcept
   // ITAS is a static PIE, so this range also contains code from all linked
   // libraries. If ITAS starts using shared libraries, their executable ranges
   // need to be considered here as well.
+  //
+  // This test also matches application threads temporarily executing safe ITAS
+  // code, such as the ELF loader, even when they hold no local RM locks. Any
+  // local-only mapping accessed there must currently be mapped eagerly.
+  // TODO: Use explicit per-thread direct-RM state so only faults that could
+  // re-enter a held local RM lock are routed to the upstream RM.
   l4_addr_t start = reinterpret_cast<l4_addr_t>(__executable_start);
   l4_addr_t end = reinterpret_cast<l4_addr_t>(_end);
 

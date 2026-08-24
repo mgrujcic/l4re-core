@@ -35,7 +35,7 @@ struct Rm_operations
       | Rm::F::No_eager_map
       // Region_flags
       | Rm::F::RWX | Rm::F::Kernel | Rm::F::Pager
-      | Rm::F::Reserved | Rm::F::Private | Rm::F::Anonymous
+      | Rm::F::Reserved | Rm::F::Private | Rm::F::Anonymous | Rm::F::Stack
       | Rm::F::Caching_mask;
 
     if (flags & ~Known_flags)

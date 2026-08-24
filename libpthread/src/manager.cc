@@ -343,7 +343,8 @@ static int pthread_allocate_stack(const pthread_attr_t *attr,
       new_thread_bottom = (char *) map_addr + guardsize;
       err = e->rm()->attach(&new_thread_bottom, stacksize,
                             L4Re::Rm::F::In_area | L4Re::Rm::F::RW
-                            | L4Re::Rm::F::Anonymous | L4Re::Rm::F::Private,
+                            | L4Re::Rm::F::Anonymous | L4Re::Rm::F::Private
+                            | L4Re::Rm::F::Stack,
                             L4::Cap<L4Re::Dataspace>(), 0, L4_PAGESHIFT,
                             L4::Cap<L4::Task>::Invalid, "manager-stack");
 
@@ -355,7 +356,8 @@ static int pthread_allocate_stack(const pthread_attr_t *attr,
 #else
       err = e->rm()->attach(&map_addr, stacksize,
                             L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW
-                            | L4Re::Rm::F::Anonymous | L4Re::Rm::F::Private,
+                            | L4Re::Rm::F::Anonymous | L4Re::Rm::F::Private
+                            | L4Re::Rm::F::Stack,
                             L4::Cap<L4Re::Dataspace>(), 0, L4_PAGESHIFT,
                             L4::Cap<L4::Task>::Invalid, "manager-stack");
       if (err < 0)
